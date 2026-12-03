@@ -1134,6 +1134,62 @@ mod tests {
     }
 
     #[test]
+    fn logo_midi_patch_evaluates_with_a_rustel_synth_target() {
+        let mut graph = PatchGraph::default();
+        graph.nodes.clear();
+        graph.connections.clear();
+        let source = graph
+            .add_node(
+                PatchNodeKind::MidiVst {
+                    plugin: "Logo MIDI".into(),
+                    is_effect: true,
+                },
+                [20.0, 24.0],
+            )
+            .expect("MIDI VST");
+        let target = graph
+            .add_node(
+                PatchNodeKind::Instrument {
+                    instrument: InstrumentKind::RustelSynth,
+                    value: "sine".into(),
+                    orc_file: None,
+                },
+                [220.0, 24.0],
+            )
+            .expect("Rustel synth");
+        let output = graph
+            .add_node(PatchNodeKind::Output, [420.0, 24.0])
+            .expect("output");
+        graph
+            .connect(source, target)
+            .expect("MIDI VST to Rustel synth");
+        graph.connect(target, output).expect("synth to output");
+
+        let code = graph
+            .generate_code_with_orchestra_root("")
+            .expect("free-running MIDI Patch generates");
+        let plan = crate::compiler::compile(
+            &code,
+            48_000,
+            120.0,
+            4,
+            4,
+            false,
+            "",
+            "",
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .expect("free-running MIDI Patch evaluates");
+
+        assert_eq!(plan.live_midi_plugin.as_deref(), Some("Logo MIDI"));
+        assert_eq!(
+            plan.hosted_midi_synth,
+            crate::compiler::RustelMidiSynth::Sine
+        );
+        assert_eq!(plan.rendered_source, Some("Free-running MIDI VST3"));
+    }
+
+    #[test]
     fn free_running_midi_source_can_target_a_hosted_vsti() {
         let mut graph = PatchGraph::default();
         graph.nodes.clear();

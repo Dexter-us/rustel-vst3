@@ -98,6 +98,9 @@ pub struct Shared {
     pub live_midi: Option<LiveMidiBridge>,
     pub live_midi_error: Option<String>,
     live_midi_plugin: Mutex<Option<String>>,
+    midi_host_plugin: Mutex<Option<String>>,
+    // Gate events if the open helper and active Patch refer to different sources.
+    live_midi_route_matches: AtomicBool,
     midi_host_child: Mutex<Option<Child>>,
     midi_host_config: Mutex<Option<PathBuf>>,
     pub peak: AtomicF32,
@@ -130,6 +133,8 @@ impl Shared {
             live_midi,
             live_midi_error,
             live_midi_plugin: Mutex::new(None),
+            midi_host_plugin: Mutex::new(None),
+            live_midi_route_matches: AtomicBool::new(false),
             midi_host_child: Mutex::new(None),
             midi_host_config: Mutex::new(None),
             peak: AtomicF32::new(0.0),
@@ -162,12 +167,6 @@ impl Shared {
     }
 
     pub fn open_live_midi_editor(&self, plugin: &VstPluginEntry) -> Result<(), String> {
-        if self.live_midi_plugin.lock().as_deref() != Some(plugin.name.as_str()) {
-            return Err(
-                "Evaluate the free-running MIDI Patch with this source and a Rustel synth target first."
-                    .into(),
-            );
-        }
         let bridge = self.live_midi.as_ref().ok_or_else(|| {
             self.live_midi_error
                 .clone()
@@ -179,6 +178,7 @@ impl Shared {
                 Ok(None) => return Err("The MIDI VST editor is already open.".into()),
                 Ok(Some(_)) => {
                     running.take();
+                    self.set_midi_host_plugin(None);
                     if let Some(config) = self.midi_host_config.lock().take() {
                         let _ = std::fs::remove_file(config);
                     }
@@ -195,8 +195,32 @@ impl Shared {
             &bridge.token_hex(),
         )?;
         *self.midi_host_config.lock() = Some(config_path);
+        self.set_midi_host_plugin(Some(plugin.name.clone()));
         *running = Some(child);
         Ok(())
+    }
+
+    fn set_active_live_midi_plugin(&self, plugin: Option<String>) {
+        *self.live_midi_plugin.lock() = plugin.clone();
+        let host_plugin = self.midi_host_plugin.lock();
+        self.live_midi_route_matches.store(
+            live_midi_source_matches(plugin.as_deref(), host_plugin.as_deref()),
+            Ordering::Release,
+        );
+    }
+
+    fn set_midi_host_plugin(&self, plugin: Option<String>) {
+        *self.midi_host_plugin.lock() = plugin.clone();
+        let active_plugin = self.live_midi_plugin.lock();
+        self.live_midi_route_matches.store(
+            live_midi_source_matches(active_plugin.as_deref(), plugin.as_deref()),
+            Ordering::Release,
+        );
+    }
+
+    pub fn live_midi_route_active(&self, plugin: &str) -> bool {
+        self.live_midi_route_matches.load(Ordering::Acquire)
+            && self.midi_host_plugin.lock().as_deref() == Some(plugin)
     }
 
     pub fn open_vst_plugin_editor(&self, editor: &rustel_vst_host::PluginEditor) {
@@ -218,6 +242,29 @@ impl Shared {
                 ))
             }
         }
+    }
+}
+
+fn live_midi_source_matches(active: Option<&str>, hosted: Option<&str>) -> bool {
+    matches!((active, hosted), (Some(active), Some(hosted)) if active == hosted)
+}
+
+#[cfg(test)]
+mod live_midi_route_tests {
+    use super::live_midi_source_matches;
+
+    #[test]
+    fn live_midi_routes_only_when_the_active_and_open_source_match() {
+        assert!(live_midi_source_matches(
+            Some("Logo MIDI"),
+            Some("Logo MIDI")
+        ));
+        assert!(!live_midi_source_matches(
+            Some("Logo MIDI"),
+            Some("Other MIDI")
+        ));
+        assert!(!live_midi_source_matches(Some("Logo MIDI"), None));
+        assert!(!live_midi_source_matches(None, Some("Logo MIDI")));
     }
 }
 
@@ -338,7 +385,8 @@ impl Engine {
         while Instant::now() < deadline {
             if let Some(plan) = self.shared.ready.pop() {
                 if plan.sample_rate == sample_rate.round() as u32 {
-                    *self.shared.live_midi_plugin.lock() = plan.live_midi_plugin.clone();
+                    self.shared
+                        .set_active_live_midi_plugin(plan.live_midi_plugin.clone());
                     self.plan = Some(plan);
                     self.reset();
                     return true;
@@ -391,7 +439,8 @@ impl Engine {
             }
         }
         if let Some(mut plan) = self.shared.ready.pop() {
-            *self.shared.live_midi_plugin.lock() = plan.live_midi_plugin.clone();
+            self.shared
+                .set_active_live_midi_plugin(plan.live_midi_plugin.clone());
             plan.backend.reset_at(self.frame);
             if let Some(old) = self.plan.as_mut()
                 && let Some(live_vsti) = old.live_vsti.as_mut()
@@ -512,10 +561,10 @@ impl Engine {
             .as_ref()
             .map(|plan| plan.hosted_midi_synth)
             .unwrap_or_default();
-        let live_midi_enabled = self
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.live_midi_plugin.is_some());
+        let live_midi_enabled = self.plan.as_ref().is_some_and(|plan| {
+            plan.live_midi_plugin.is_some()
+                && self.shared.live_midi_route_matches.load(Ordering::Acquire)
+        });
         let live_vsti_enabled = self
             .plan
             .as_ref()
@@ -794,7 +843,7 @@ impl Engine {
                     let value = pcm[index * 2 + channel.min(1)] * (gain * self.gate)
                         + midi_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
                     let value = value
-                        + hosted_midi_pcm[index * 2 + channel.min(1)] * (gain * self.gate)
+                        + hosted_midi_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate)
                         + live_vsti_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate)
                         + live_csound_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
                     // Contain a failed DSP voice instead of passing NaN to a DAW.

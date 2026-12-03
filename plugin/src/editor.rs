@@ -1350,8 +1350,11 @@ fn draw_patch_node_fields(
                     match entry {
                         Some(entry) => match shared.open_live_midi_editor(&entry) {
                             Ok(()) => {
-                                *patch_message =
-                                    "The MIDI VST editor opened and is streaming to the connected instrument. Close it to stop.".into();
+                                *patch_message = if shared.live_midi_route_active(&entry.name) {
+                                    "The MIDI VST editor opened and is streaming to the active Patch target. Close it to stop.".into()
+                                } else {
+                                    "The MIDI VST editor opened. MIDI will route when a Patch using this source and target is active.".into()
+                                };
                             }
                             Err(error) => *patch_message = error,
                         },
