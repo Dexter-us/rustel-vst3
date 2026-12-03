@@ -217,11 +217,11 @@ impl Default for PatchGraph {
                     value: "sine".into(),
                     orc_file: None,
                 },
-                [240.0, 24.0],
+                [146.0, 24.0],
             )
             .expect("default patch node");
         let output = graph
-            .add_node(PatchNodeKind::Output, [466.0, 24.0])
+            .add_node(PatchNodeKind::Output, [278.0, 24.0])
             .expect("default patch node");
         graph.connect(pattern, synth).expect("default MIDI wire");
         graph.connect(synth, output).expect("default audio wire");
@@ -1397,8 +1397,13 @@ mod tests {
     fn patch_state_round_trips_and_keeps_connections() {
         let mut graph = PatchGraph::default();
         graph.nodes[0].collapsed = true;
+        graph.nodes[0].position = [48.0, 72.0];
+        graph.nodes[1].position = [284.0, 91.0];
         let saved = graph.to_json().expect("serialize patch");
         assert_eq!(PatchGraph::from_json(&saved).expect("restore patch"), graph);
+        let restored = PatchGraph::from_json(&saved).expect("restore saved layout");
+        assert_eq!(restored.nodes[0].position, [48.0, 72.0]);
+        assert_eq!(restored.nodes[1].position, [284.0, 91.0]);
     }
 
     #[test]

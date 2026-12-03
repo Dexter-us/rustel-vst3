@@ -15,6 +15,7 @@ The source passes `cargo check --workspace --locked` on Linux with Rust 1.98.1. 
 - Press **Evaluate** or **Ctrl+Enter** to prepare the score without evaluating JavaScript in the audio callback.
 - Use built-in synths and the bundled `bd` kick sample.
 - Host installed x64 VST3 instruments with `.vsti("name")` and audio effects with `.vst("name", { parameter: value })`.
+- Open the selected VST3 instrument or effect's own editor from its Patch block. Ordinary VST chains run from prepared live instances, so editor changes affect the playing sound.
 - Scan the standard Windows VST3 folders and browse to add extra plugin folders without changing Windows environment settings. The bundled scan helper runs without a console window.
 - Accept DAW MIDI note-on/off and velocity input; MIDI notes use the first basic oscillator sound in the active score.
 - Capture note-on/off and velocity from hosted VST3 MIDI generators/processors and route phrase-rendered output to Rustel synths, samples, wavetables, KabelSalat graphs, Csound instruments, or hosted VSTi plugins.
@@ -31,7 +32,16 @@ The source passes `cargo check --workspace --locked` on Linux with Rust 1.98.1. 
 
 This prototype evaluates the selected number of cycles on a background worker and repeats the resulting note sequence. For example, `<c e g>` varies over three cycles: select a phrase length divisible by three to preserve that progression at the repeat boundary. Random choices also repeat with the prepared phrase.
 
-This design keeps JavaScript, queries, allocation, plugin loading, and score-resource loading out of the plugin callback and allows playback without a just-in-time scheduling worker during an offline bounce. Live code edits replace the phrase when preparation finishes, not on a quantized boundary. Scores that use Csound or hosted VST3 plugins render the selected phrase off-thread before playback; the rendered result repeats exactly until the next evaluation.
+This design keeps JavaScript, queries, allocation, plugin loading, and score-resource loading out of the plugin callback and allows playback without a just-in-time scheduling worker during an offline bounce. Live code edits replace the phrase when preparation finishes, not on a quantized boundary. Ordinary VST3 instrument/effect chains use live instances prepared off-thread and repeat the prepared note sequence; their sound can change as you edit the plugins. Csound scores and captured-MIDI phrase routes still render off-thread and repeat their fixed audio until the next evaluation.
+
+### Open a synth or effect editor
+
+1. Select the scanned VST3 in its **Instrument** or **VST effect** Patch block, connect it, generate the score, and press **Evaluate**.
+2. Click **Open editor** in that block. This opens the plugin's own Windows GUI for the instance playing inside Rustel, not an independent helper copy. The VSTi receiving a free-running MIDI source also supports this button.
+3. Close the window or use **Hide** to hide it without resetting the sound. **Open editor** shows the same view again. If the same plugin is used more than once, choose its instance from the menu.
+4. Generating/evaluating a replacement Patch disposes the old views. Unsupported editors report an error without replacing the last good Patch.
+
+Editor access currently applies to live VST chains and live MIDI-to-VSTi targets, not the pre-rendered Csound/captured-MIDI phrase paths or scores using the built-in `.room()` bus. MIDI-indexed sources retain phrase capture even without a target directive. Score-specified parameter automation still takes precedence when a new note applies it. Changes made only in the plugin GUI are not yet serialized into the DAW project; put lasting values in the score or save the plugin's own preset before evaluating a replacement Patch. Native editor window handling needs Windows/VSTHost verification; Linux checks do not establish Windows GUI compatibility.
 
 Phrase-rendered hosted MIDI routing is bounded to the prepared phrase. It currently carries note-on, note-off, and velocity only; MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Built-in Rustel targets include the four oscillator waveforms, supersaw, pulse, SBD, noise colors, bytebeat, ZzFX, and one; sample, wavetable, KabelSalat graph, Csound, and hosted VSTi targets are supported for phrase-rendered MIDI.
 

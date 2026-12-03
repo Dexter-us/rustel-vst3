@@ -80,6 +80,7 @@ pub struct PreparedPlan {
     pub live_midi_plugin: Option<String>,
     pub live_vsti: Option<LiveVstiProcessor>,
     pub live_csound: Option<LiveCsoundProcessor>,
+    pub vst_editors: Vec<rustel_vst_host::PluginEditor>,
     pub period_beats: f64,
     pub rendered_bpm: f64,
     pub sample_rate: u32,
@@ -481,7 +482,7 @@ fn prepare_live_vsti_target(
     target_name: &str,
     sample_rate: u32,
     cancelled: &AtomicBool,
-) -> Result<LiveVstiProcessor, String> {
+) -> Result<(LiveVstiProcessor, rustel_vst_host::PluginEditor), String> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("Score evaluation was cancelled.".into());
     }
@@ -527,37 +528,194 @@ fn prepare_live_vsti_target(
         .insert_live_midi(key, sample_rate, slot)
         .ok_or_else(|| format!("Could not prepare live VSTi target {target_name}."))?;
 
-    Ok(Box::new(move |command| match command {
-        LiveVstiCommand::NoteOn {
-            channel,
-            note,
-            velocity,
-            frame_offset,
-        } => instrument.note_on(channel, note, velocity, frame_offset),
-        LiveVstiCommand::NoteOff {
-            channel,
-            note,
-            frame_offset,
-        } => instrument.note_off(channel, note, frame_offset),
-        LiveVstiCommand::Submit {
-            left,
-            right,
-            beats,
-            tempo,
-        } => {
-            instrument.sync(beats, tempo, 0);
-            instrument.submit(left, right);
-            true
+    let editor = host
+        .editor_for(key, sample_rate, slot)
+        .ok_or_else(|| format!("Could not attach the editor to {target_name}."))?;
+    Ok((
+        Box::new(move |command| match command {
+            LiveVstiCommand::NoteOn {
+                channel,
+                note,
+                velocity,
+                frame_offset,
+            } => instrument.note_on(channel, note, velocity, frame_offset),
+            LiveVstiCommand::NoteOff {
+                channel,
+                note,
+                frame_offset,
+            } => instrument.note_off(channel, note, frame_offset),
+            LiveVstiCommand::Submit {
+                left,
+                right,
+                beats,
+                tempo,
+            } => {
+                instrument.sync(beats, tempo, 0);
+                instrument.submit(left, right);
+                true
+            }
+            LiveVstiCommand::Collect { left, right } => {
+                instrument.collect(left, right);
+                true
+            }
+            LiveVstiCommand::Reset => {
+                instrument.reset();
+                true
+            }
+        }),
+        editor,
+    ))
+}
+
+fn prepare_score_plugins(source: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    let host = rustel_runtime::vst::host();
+    let names = rustel_runtime::vst::names_in_source(source);
+    for name in &names {
+        host.resolve(name, false);
+    }
+    if !host.wait_idle_within(std::time::Duration::from_secs(120), || {
+        cancelled.load(Ordering::Acquire)
+    }) {
+        return Err(
+            "VST3 loading was cancelled or timed out; the previous phrase was kept.".into(),
+        );
+    }
+    for name in names {
+        match host.resolve(&name, false) {
+            rustel_runtime::vst::Resolved::Ready(..) => {}
+            rustel_runtime::vst::Resolved::Missing => {
+                return Err(format!("No scanned VST3 has the name '{name}'."));
+            }
+            rustel_runtime::vst::Resolved::Failed(error) => {
+                return Err(format!("{name} did not load: {error}"));
+            }
+            rustel_runtime::vst::Resolved::Pending => {
+                return Err(format!("{name} is still loading. Try Evaluate again."));
+            }
         }
-        LiveVstiCommand::Collect { left, right } => {
-            instrument.collect(left, right);
-            true
+    }
+    Ok(())
+}
+
+fn source_uses_indexed_midi(source: &str) -> Result<bool, String> {
+    let host = rustel_runtime::vst::host();
+    let names = rustel_runtime::vst::names_in_source(source)
+        .into_iter()
+        .filter_map(|name| host.loaded(&name).map(|plugin| plugin.name().to_owned()))
+        .collect::<Vec<_>>();
+    let catalog = crate::vst_catalog::VstCatalog::load()?;
+    Ok(host.plugins().iter().any(|plugin| {
+        if !names.iter().any(|name| name == &plugin.name) {
+            return false;
         }
-        LiveVstiCommand::Reset => {
-            instrument.reset();
-            true
-        }
+        let key = if plugin.class_id.is_empty() {
+            format!("{}\t{}\t{}", plugin.vendor, plugin.name, plugin.categories)
+        } else {
+            plugin.class_id.clone()
+        };
+        catalog.preference(&key, 0).midi_source
+            || plugin.categories.split('|').any(|category| {
+                matches!(
+                    category.to_ascii_lowercase().as_str(),
+                    "midi" | "midieffect" | "midigenerator"
+                )
+            })
     }))
+}
+
+fn source_uses_phrase_reverb(source: &str) -> bool {
+    // The built-in room bus is still prepared by the phrase renderer, not
+    // by the bounded live backend. Prefer that path conservatively, even
+    // when a room call appears in a comment, rather than regress playback.
+    source.match_indices("room").any(|(at, name)| {
+        !source[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|character| character.is_alphanumeric() || character == '_')
+            && source[at + name.len()..].trim_start().starts_with('(')
+    })
+}
+
+fn prepare_interactive_inserts(
+    backend: &mut ScalarBackend,
+    onsets: &mut [OnsetEvent],
+    sample_rate: u32,
+    cancelled: &AtomicBool,
+) -> Result<Vec<rustel_vst_host::PluginEditor>, String> {
+    let host = rustel_runtime::vst::host();
+    let mut chains = HashMap::new();
+    let mut inserts = std::collections::BTreeMap::new();
+    for onset in onsets {
+        if onset.controls.instrument.is_none() && onset.controls.effects.iter().all(Option::is_none)
+        {
+            continue;
+        }
+        // A pattern may alternate plugin names or presets. Prepare each
+        // distinct combination ahead of time rather than loading a new
+        // plugin when the callback reaches that note.
+        let signature = (
+            onset.controls.insert_chain(),
+            onset.controls.instrument.map(|control| control.key),
+            onset
+                .controls
+                .effects
+                .map(|control| control.map(|control| control.key)),
+        );
+        let chain = *chains
+            .entry(signature)
+            .or_insert_with(|| MIDI_TARGET_CHAIN.fetch_add(1, Ordering::Relaxed));
+        onset.controls.insert_chain = Some(chain);
+        let requested = onset
+            .controls
+            .instrument
+            .map(|control| (InsertSlot::instrument(chain), control))
+            .into_iter()
+            .chain(
+                onset
+                    .controls
+                    .effects
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(place, control)| {
+                        let control = (*control)?;
+                        Some((InsertSlot::effect(chain, control.stage(place)), control))
+                    }),
+            );
+        for (slot, control) in requested {
+            if let Some(previous) = inserts.insert(slot, control)
+                && previous.key != control.key
+            {
+                return Err("A live VST chain cannot switch plugin types within a phrase. Put each plugin on a separate Patch branch.".into());
+            }
+        }
+    }
+    if chains.len() > 64 {
+        return Err("A live Patch supports at most 64 VST chains.".into());
+    }
+    let named = chains.values().copied().collect::<Vec<_>>();
+    backend.set_named_insert_chains(1, &named);
+    let mut editors = Vec::new();
+    for (slot, control) in inserts {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Score evaluation was cancelled.".into());
+        }
+        let mut insert = host
+            .insert_interactive(control.key, sample_rate, slot)
+            .ok_or(
+                "Could not prepare a live VST3 instance. Check the scan and try Evaluate again.",
+            )?;
+        for parameter in control.params() {
+            insert.set_param_now(*parameter);
+        }
+        let editor = host
+            .editor_for(control.key, sample_rate, slot)
+            .ok_or("Could not connect the editor to the playing VST3 instance.")?;
+        if backend.install_insert(slot, insert).is_some() {
+            return Err("Could not install a VST3 instance in the prepared Patch.".into());
+        }
+        editors.push(editor);
+    }
+    Ok(editors)
 }
 
 fn render_midi_to_vsti(
@@ -711,11 +869,14 @@ pub fn compile(
                 "Live MIDI playback needs a valid tempo, phrase length, and sample rate.".into(),
             );
         }
+        let mut vst_editors = Vec::new();
         let (synth, live_vsti, live_csound) = match midi_target {
             Some(HostedMidiTarget::Rustel(synth)) => (synth, None, None),
             Some(HostedMidiTarget::Vsti(target_name)) => {
                 crate::portable_vst::configure(vst3_folders, cancelled)?;
-                let live_vsti = prepare_live_vsti_target(&target_name, sample_rate, cancelled)?;
+                let (live_vsti, editor) =
+                    prepare_live_vsti_target(&target_name, sample_rate, cancelled)?;
+                vst_editors.push(editor);
                 (RustelMidiSynth::Sine, Some(live_vsti), None)
             }
             Some(HostedMidiTarget::Csound(target_name)) => {
@@ -756,6 +917,7 @@ pub fn compile(
             live_midi_plugin: Some(source_name.clone()),
             live_vsti,
             live_csound,
+            vst_editors,
             period_beats,
             rendered_bpm: bpm,
             sample_rate,
@@ -795,6 +957,14 @@ pub fn compile(
             .with_score_import_access(import_access),
     )
     .map_err(|error| error.to_string())?;
+    if uses_vst {
+        // The device-free scheduler otherwise uses BundledOnly, whose
+        // default insert lookup cannot resolve VST requests. The runtime's
+        // SampleLibrary provides the plugin lookup as well as samples.
+        session
+            .enable_default_samples()
+            .map_err(|error| error.to_string())?;
+    }
     session
         .set_query_hap_budget(MAX_EVENTS as u64)
         .map_err(|error| error.to_string())?;
@@ -803,7 +973,23 @@ pub fn compile(
         .map_err(|error| error.to_string())?;
     // The DAW, not setcps/setcpm in a score, owns the clock.
     session.retime(0.0, cps, 0.0);
-    if allow_csound || uses_vst {
+    let indexed_midi = if uses_vst && !requires_csound && midi_target.is_none() {
+        // Resolving before conversion prevents the first evaluation from
+        // silently losing the VST while its lazy load is still pending.
+        prepare_score_plugins(source, cancelled)?;
+        source_uses_indexed_midi(source)?
+    } else {
+        false
+    };
+    // Csound and captured MIDI still use the deterministic offline phrase
+    // path. Ordinary VST chains are prepared below as live instances so
+    // their own editor changes affect the sound immediately.
+    if requires_csound
+        || midi_target.is_some()
+        || indexed_midi
+        || (uses_vst && source_uses_phrase_reverb(source))
+        || (allow_csound && !uses_vst)
+    {
         let frame_count = (duration * f64::from(sample_rate)).round();
         let samples = frame_count as usize * 2;
         let bytes = samples
@@ -959,6 +1145,7 @@ pub fn compile(
             live_midi_plugin: None,
             live_vsti: None,
             live_csound: None,
+            vst_editors: Vec::new(),
             period_beats,
             rendered_bpm: bpm,
             sample_rate,
@@ -1008,6 +1195,11 @@ pub fn compile(
         onsets.push(onset);
     }
     let mut backend = ScalarBackend::prepared(sample_rate, 64)?;
+    let vst_editors = if uses_vst {
+        prepare_interactive_inserts(&mut backend, &mut onsets, sample_rate, cancelled)?
+    } else {
+        Vec::new()
+    };
     backend.prepare_finite_playback(&onsets)?;
     let mut notes = onsets
         .into_iter()
@@ -1031,11 +1223,108 @@ pub fn compile(
         live_midi_plugin: None,
         live_vsti: None,
         live_csound: None,
+        vst_editors,
         period_beats,
         rendered_bpm: bpm,
         sample_rate,
         diagnostics,
     }))
+}
+
+#[cfg(test)]
+mod editor_playback_tests {
+    use super::*;
+    use rustel_engine::audio::AudioBackend;
+
+    #[test]
+    fn room_scores_keep_the_existing_phrase_rendering_path() {
+        assert!(source_uses_phrase_reverb("note('c4').room(0.5)"));
+        assert!(source_uses_phrase_reverb("room \n (0.5)"));
+        assert!(!source_uses_phrase_reverb("note('c4').roomsize(2)"));
+        assert!(!source_uses_phrase_reverb("const bedroom = 1;"));
+    }
+
+    #[test]
+    fn editor_enabled_vst_chain_plays_from_prepared_live_instances() {
+        std::thread::Builder::new()
+            .stack_size(rustel_engine::QUERY_WORKER_STACK_BYTES)
+            .spawn(|| {
+                let root = std::env::temp_dir()
+                    .join(format!("rustel-editor-playback-{}", std::process::id()));
+                std::fs::create_dir_all(&root).unwrap();
+                crate::test_fixture::install(&root);
+                let host = rustel_runtime::vst::host();
+                host.scan(std::slice::from_ref(&root));
+                host.wait_idle();
+                let source =
+                    "note('c4').vsti('Rustel Fixture Tone').vst('Rustel Fixture', { gain: 0.25 })";
+                prepare_score_plugins(source, &AtomicBool::new(false)).unwrap();
+                let mut session = Session::with_config(
+                    SessionConfig::default()
+                        .with_sample_rate(48_000)
+                        .with_cps(1.0)
+                        .with_horizon(1.0),
+                )
+                .unwrap();
+                session.enable_default_samples().unwrap();
+                let cancelled = AtomicBool::new(false);
+                session
+                    .evaluate_no_fallback_cancellable(source, &cancelled)
+                    .unwrap();
+                host.wait_idle();
+                let events = session.schedule_audio_through(0.0, 1.0, 48_000).unwrap();
+                assert!(!events.is_empty(), "the VST score must schedule notes");
+                let mut onsets = events
+                    .into_iter()
+                    .map(|event| {
+                        let mut onset = OnsetEvent::new(
+                            event.target_frame,
+                            event.freq_hz,
+                            event.gain,
+                            event.duration_secs,
+                        )
+                        .with_controls(event.controls);
+                        onset.onset_lead = event.onset_lead;
+                        onset
+                    })
+                    .collect::<Vec<_>>();
+                let original_chain = onsets[0].controls.insert_chain();
+                let mut backend = ScalarBackend::prepared(48_000, 64).unwrap();
+                let editors =
+                    prepare_interactive_inserts(&mut backend, &mut onsets, 48_000, &cancelled)
+                        .unwrap();
+                assert_eq!(
+                    editors.len(),
+                    2,
+                    "instrument and effect each have an editor"
+                );
+                assert_ne!(onsets[0].controls.insert_chain(), original_chain);
+                assert_eq!(editors[0].slot.chain, editors[1].slot.chain);
+                backend.prepare_finite_playback(&onsets).unwrap();
+                for onset in onsets {
+                    assert!(backend.try_note_prepared(onset.into_prepared()));
+                }
+                let mut peak = 0.0_f32;
+                let mut pcm = [0.0; 128];
+                for _ in 0..100 {
+                    backend.process_block(&mut pcm, 64);
+                    peak = pcm.iter().fold(peak, |peak, value| peak.max(value.abs()));
+                }
+                assert!(
+                    peak > 0.001,
+                    "the playing instances must produce audible audio"
+                );
+                assert_eq!(backend.missing_insert_events(), 0);
+                backend.reset_at(48_000);
+                assert_eq!(editors.len(), 2, "transport reset retains editor access");
+                drop((backend, session, editors));
+                host.wait_idle();
+                let _ = std::fs::remove_dir_all(root);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

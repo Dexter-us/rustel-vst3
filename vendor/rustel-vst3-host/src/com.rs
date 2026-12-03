@@ -106,9 +106,8 @@ impl IHostApplicationTrait for HostApp {
     }
 }
 
-/// The controller reports edits and restart requests here. There is no
-/// plugin window, so the host has nothing to do with an edit. A restart
-/// request for a new latency sets the flag in the cell of the copy.
+/// The controller reports edits and restart requests here. Editor changes
+/// cross a bounded lock-free queue to this exact processor instance.
 pub(crate) struct Handler {
     state: Arc<CopyState>,
 }
@@ -128,8 +127,22 @@ impl IComponentHandlerTrait for Handler {
         kResultOk
     }
 
-    unsafe fn performEdit(&self, _id: ParamID, _value: ParamValue) -> tresult {
-        kResultOk
+    unsafe fn performEdit(&self, id: ParamID, value: ParamValue) -> tresult {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return kInvalidArgument;
+        }
+        if self
+            .state
+            .queue_editor_parameter(rustel_audio::InsertParam {
+                id,
+                value: value as f32,
+            })
+        {
+            kResultOk
+        } else {
+            self.state.lost_values.fetch_add(1, Ordering::Relaxed);
+            kResultFalse
+        }
     }
 
     unsafe fn endEdit(&self, _id: ParamID) -> tresult {

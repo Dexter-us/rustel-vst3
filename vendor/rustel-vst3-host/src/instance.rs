@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 
+use crossbeam_queue::ArrayQueue;
 use rustel_audio::{
     INSERT_DRAIN_QUIET_SECONDS, InsertKey, InsertNote, InsertParam, MAX_INSERT_PARAMS, OrbitInsert,
 };
@@ -44,6 +45,7 @@ const MAX_TIMED_PARAMS: usize = 512;
 /// The parameters with a value from a note at one time. A parameter past
 /// this count keeps its value when a later note does not carry its key.
 const MAX_CHANGED_PARAMS: usize = 32;
+const EDITOR_PARAMETER_QUEUE_CAPACITY: usize = 256;
 // One block carries the values of a note and the restore of the values of
 // the note before.
 const _: () = assert!(MAX_CHANGES >= 2 * MAX_INSERT_PARAMS);
@@ -218,9 +220,31 @@ pub(crate) struct CopyState {
     /// the block had no room for one more parameter.
     pub lost_values: AtomicU32,
     pub midi_capture: Option<MidiCapture>,
+    /// Editor changes enter from a non-audio thread and are drained by the
+    /// instance at the start of its next block.
+    editor_parameters: Option<Arc<ArrayQueue<InsertParam>>>,
+    /// Registry key owned by the plugin thread. It carries no UI pointer
+    /// across threads and is invalidated before controller termination.
+    pub editor_id: AtomicU64,
 }
 
 impl CopyState {
+    pub(crate) fn queue_editor_parameter(&self, parameter: InsertParam) -> bool {
+        let Some(queue) = &self.editor_parameters else {
+            return false;
+        };
+        // Some DAWs suspend audio while stopped. Retain the latest edits
+        // rather than filling the queue and losing the slider's final value.
+        if queue.force_push(parameter).is_some() {
+            self.lost_values.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    fn pop_editor_parameter(&self) -> Option<InsertParam> {
+        self.editor_parameters.as_ref()?.pop()
+    }
+
     /// Where the copy is.
     pub(crate) fn place(&self) -> Place {
         match self.place.load(Ordering::Relaxed) {
@@ -325,6 +349,7 @@ impl Loaded {
         let cell = Arc::new(CopyState {
             restart_asked,
             midi_capture,
+            editor_parameters: Some(Arc::new(ArrayQueue::new(EDITOR_PARAMETER_QUEUE_CAPACITY))),
             ..CopyState::default()
         });
         let handler = Handler::new(Arc::clone(&cell));
@@ -388,6 +413,12 @@ impl Loaded {
         let state = Stream::new(Vec::new());
         if unsafe { loaded.component.getState(pointer(&state)) } == kResultOk && !state.is_empty() {
             loaded.show_state_to_controller(&state);
+        }
+        if let Some(controller) = &loaded.controller {
+            loaded.state.editor_id.store(
+                crate::editor::register(controller.clone()),
+                Ordering::Release,
+            );
         }
         Ok(loaded)
     }
@@ -832,6 +863,7 @@ impl Whole {
     /// The fields drop where this runs: the final release of a plugin
     /// object can destroy objects that belong on this thread.
     fn end(self) {
+        crate::editor::unregister(self.state.editor_id.swap(0, Ordering::AcqRel));
         if let Some(running) = &self.running {
             running.fetch_sub(1, Ordering::Relaxed);
         }
@@ -1541,6 +1573,20 @@ impl Instance {
             }
         }
         self.queue_note_events(frames);
+        for _ in 0..MAX_CHANGES {
+            let Some(parameter) = self.state.pop_editor_parameter() else {
+                break;
+            };
+            // A later note restore must return to the user's edited value,
+            // not the default that preceded opening the editor.
+            if let Ok(index) = self
+                .base
+                .binary_search_by_key(&parameter.id, |entry| entry.0)
+            {
+                self.base[index].1 = f64::from(parameter.value);
+            }
+            self.set_param_now(parameter);
+        }
         self.queue_param_changes(frames);
         self.output_events.clear();
         let mut state = ProcessContext_::StatesAndFlags_::kTempoValid
@@ -1820,6 +1866,28 @@ fn silence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_parameter_queue_is_bounded_and_keeps_instances_separate() {
+        let cell = CopyState {
+            editor_parameters: Some(Arc::new(ArrayQueue::new(2))),
+            ..CopyState::default()
+        };
+        let other = CopyState {
+            editor_parameters: Some(Arc::new(ArrayQueue::new(2))),
+            ..CopyState::default()
+        };
+        let value = InsertParam { id: 17, value: 0.5 };
+        let final_value = InsertParam { id: 17, value: 0.9 };
+        assert!(cell.queue_editor_parameter(value));
+        assert!(cell.queue_editor_parameter(value));
+        assert!(cell.queue_editor_parameter(final_value));
+        assert_eq!(cell.lost_values.load(Ordering::Relaxed), 1);
+        assert_eq!(cell.pop_editor_parameter(), Some(value));
+        assert_eq!(cell.pop_editor_parameter(), Some(final_value));
+        assert!(cell.pop_editor_parameter().is_none());
+        assert!(other.pop_editor_parameter().is_none());
+    }
 
     #[test]
     fn live_midi_events_keep_channel_pitch_and_sample_position() {

@@ -93,6 +93,8 @@ pub struct Shared {
     pub vst_sort: Mutex<VstSort>,
     pub vst_parameter_request: Mutex<Option<String>>,
     pub vst_parameter_state: Mutex<VstParameterState>,
+    pub vst_editors: Mutex<Vec<rustel_vst_host::PluginEditor>>,
+    vst_editor_result: Mutex<Option<std::sync::mpsc::Receiver<Result<(), String>>>>,
     pub live_midi: Option<LiveMidiBridge>,
     pub live_midi_error: Option<String>,
     live_midi_plugin: Mutex<Option<String>>,
@@ -123,6 +125,8 @@ impl Shared {
             vst_sort: Mutex::new(VstSort::Name),
             vst_parameter_request: Mutex::new(None),
             vst_parameter_state: Mutex::new(VstParameterState::default()),
+            vst_editors: Mutex::new(Vec::new()),
+            vst_editor_result: Mutex::new(None),
             live_midi,
             live_midi_error,
             live_midi_plugin: Mutex::new(None),
@@ -194,10 +198,34 @@ impl Shared {
         *running = Some(child);
         Ok(())
     }
+
+    pub fn open_vst_plugin_editor(&self, editor: &rustel_vst_host::PluginEditor) {
+        *self.vst_editor_result.lock() = Some(editor.open());
+    }
+
+    pub fn poll_vst_editor_result(&self) -> Option<Result<(), String>> {
+        let mut pending = self.vst_editor_result.lock();
+        match pending.as_ref()?.try_recv() {
+            Ok(result) => {
+                *pending = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *pending = None;
+                Some(Err(
+                    "The plugin host stopped before opening its editor.".into()
+                ))
+            }
+        }
+    }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        for editor in self.vst_editors.get_mut().drain(..) {
+            let _ = editor.dispose().recv_timeout(Duration::from_secs(2));
+        }
         if let Some(mut child) = self.midi_host_child.get_mut().take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1436,11 +1464,17 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                     let diagnostics = plan.diagnostics.clone();
                     let rendered_source = plan.rendered_source;
                     let rendered_bpm = plan.rendered_bpm;
+                    let vst_editors = plan.vst_editors.clone();
                     // Only the worker publishes plans. Removing an obsolete,
                     // unconsumed plan here frees it away from the audio thread.
                     let _ = shared.ready.pop();
                     match shared.ready.push(plan) {
                         Ok(()) => {
+                            for old in
+                                std::mem::replace(&mut *shared.vst_editors.lock(), vst_editors)
+                            {
+                                old.dispose();
+                            }
                             *params.applied.lock() = source.clone();
                             last_applied = source;
                             *shared.status.lock() = if let Some(rendered_source) = rendered_source

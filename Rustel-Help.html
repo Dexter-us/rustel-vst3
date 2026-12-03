@@ -244,7 +244,7 @@
           <li>By default, playback follows the DAW transport, tempo, position, and loop jumps. Turn off <strong>Follow DAW</strong> for a free-running preview when the host continues processing audio while stopped.</li>
           <li>Output gain starts at −6 dB. It is not a brick-wall limiter; keep monitoring volume low while testing new scores.</li>
         </ul>
-        <p>The phrase length controls how many cycles Rustel prepares before repeating them. Choose a cycle count that fits your pattern: a three-part progression such as <code>&lt;c e g&gt;</code> needs a phrase length divisible by three to repeat at the same point in the progression. Scores that use hosted VST3 plugins are rendered off the audio callback and then repeat as a fixed phrase.</p>
+        <p>The phrase length controls how many cycles Rustel prepares before repeating them. Choose a cycle count that fits your pattern: a three-part progression such as <code>&lt;c e g&gt;</code> needs a phrase length divisible by three to repeat at the same point in the progression. Ordinary hosted VST3 chains repeat prepared notes through live plugins; their sound can change as you adjust the plugins. Csound scores and captured-MIDI phrase routes still repeat pre-rendered audio until you evaluate again.</p>
       </section>
 
       <section id="patterns">
@@ -278,8 +278,15 @@
   .vsti("Your instrument")
   .vst("Your effect", { mix: 0.5 })</code></pre>
         <p>To find the correct parameter names, right-click the effect name inside <code>.vst("...")</code> in the score editor. Rustel loads the effect's exposed controls in the background; choose a control to insert its default value into the effect call. The score editor's right-click menu also has Copy, Cut, and Paste actions.</p>
+        <h3>Open an instrument or effect's own window</h3>
+        <ol>
+          <li>Select the scanned VST3 in its Patch instrument or effect block, connect the blocks, generate the score, and press <strong>Evaluate</strong>.</li>
+          <li>Click <strong>Open editor</strong> on that block. Its own Windows GUI opens for the instance playing your Patch, not a second helper copy. A VSTi receiving a free-running MIDI source also supports this button.</li>
+          <li>Closing the window or clicking <strong>Hide</strong> hides the view without resetting the sound. <strong>Open editor</strong> shows that same view again. If a plugin has multiple playing instances, choose the instance in the menu.</li>
+        </ol>
+        <p>This applies to live VST3 chains, not the pre-rendered Csound or captured-MIDI phrase paths, or scores using the built-in <code>.room()</code> bus. A plugin that has no supported native editor gives an error; the current Patch stays intact. Score-specified parameter values can override GUI changes on subsequent notes. GUI-only edits are not yet saved in the DAW project: put lasting values in the score or save the plugin's preset before evaluating a replacement Patch. The native Windows window workflow still needs verification in VSTHost.</p>
         <h3>Route MIDI from a hosted VST3</h3>
-        <p>Some VST3 generators and processors emit MIDI note events. Rustel captures their note-on, note-off, and velocity output during phrase rendering. By default, generated notes play through Rustel’s sine synth:</p>
+        <p>Some VST3 generators and processors emit MIDI note events. Mark the plugin as a source in the <strong>MIDI index</strong> or add an explicit MIDI target directive to select phrase capture rather than ordinary live audio hosting. Rustel captures note-on, note-off, and velocity output during phrase rendering. By default, indexed MIDI sources play generated notes through Rustel’s sine synth:</p>
         <pre><code>note("c4 ~ e4").vsti("MIDI generator")</code></pre>
         <p>Choose a different built-in Rustel sound with a target directive:</p>
         <pre><code>// MIDI target: rustel "supersaw"

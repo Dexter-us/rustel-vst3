@@ -27,6 +27,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ce183b975b8fc736a20919c4002717255fbd867df575c792aeefa9a56a73ad0"
 
 [[package]]
+name = "crossbeam-queue"
+version = "0.3.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "03e8bd762f7479489c70ed6c768ddca99d7296857de437a68dcb2a94365b3fae"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "inotify"
 version = "0.11.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -236,11 +251,22 @@ dependencies = [
 name = "rustel-vst3"
 version = "0.1.6"
 dependencies = [
+ "crossbeam-queue",
  "libloading",
  "notify",
  "rustel-audio",
+ "rustel-vst3-fixture",
  "serde",
  "serde_json",
+ "vst3",
+ "windows-sys",
+]
+
+[[package]]
+name = "rustel-vst3-fixture"
+version = "0.1.6"
+source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+dependencies = [
  "vst3",
 ]
 

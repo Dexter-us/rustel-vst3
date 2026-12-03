@@ -664,10 +664,10 @@ fn insert_code_at_char_range(
     (result, start + insertion.chars().count())
 }
 
-const PATCH_NODE_WIDTH: f32 = 158.0;
+const PATCH_NODE_WIDTH: f32 = 112.0;
 const PATCH_NODE_HEIGHT: f32 = 112.0;
 const PATCH_NODE_CONTENT_HEIGHT: f32 = 60.0;
-const PATCH_NODE_COLUMN_STEP: f32 = 178.0;
+const PATCH_NODE_COLUMN_STEP: f32 = 132.0;
 const PATCH_NODE_ROW_STEP: f32 = 158.0;
 const PATCH_NODE_COLLISION_HEIGHT: f32 = PATCH_NODE_HEIGHT + 36.0;
 
@@ -914,6 +914,12 @@ fn draw_patch_editor(
             file_ui.patch_wire_from = None;
         }
     });
+    if let Some(result) = shared.poll_vst_editor_result() {
+        file_ui.patch_message = match result {
+            Ok(()) => "Plugin editor opened. Its controls change this Patch's playing instance. Close the window to hide it; Open editor shows it again.".into(),
+            Err(error) => error,
+        };
+    }
     if !file_ui.patch_message.is_empty() {
         ui.colored_label(Color32::LIGHT_RED, &file_ui.patch_message);
     }
@@ -1095,6 +1101,7 @@ fn draw_patch_editor(
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.set_min_size(egui::vec2(PATCH_NODE_WIDTH - 12.0, 0.0));
+                        ui.set_max_width(PATCH_NODE_WIDTH - 12.0);
                         ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                         let mut node_drag_delta = egui::Vec2::ZERO;
                         ui.horizontal(|ui| {
@@ -1157,7 +1164,7 @@ fn draw_patch_editor(
                                 });
                             ui.add_space(4.0);
                         }
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if let Some(input) = node.kind.input_kind() {
                                 let connected = file_ui
                                     .patch_graph
@@ -1329,7 +1336,11 @@ fn draw_patch_node_fields(
                 ui.small("Connect it to a Rustel synth, scanned VSTi, or Csound instrument.");
                 ui.small("For Csound, load an ORC and enable Allow native Csound.");
                 ui.small("The VST editor opens by itself; streaming starts automatically.");
-                if ui.button("Open MIDI VST editor").clicked() {
+                if ui
+                    .button("Open MIDI")
+                    .on_hover_text("Open the MIDI VST editor; streaming starts automatically.")
+                    .clicked()
+                {
                     let entry = shared
                         .vst_plugins
                         .lock()
@@ -1361,6 +1372,7 @@ fn draw_patch_node_fields(
             let previous = *instrument;
             egui::ComboBox::from_id_salt(("rustel-patch-instrument", id))
                 .selected_text(instrument.label())
+                .width(PATCH_NODE_WIDTH - 32.0)
                 .show_ui(ui, |ui| {
                     for choice in [
                         InstrumentKind::RustelSynth,
@@ -1383,6 +1395,7 @@ fn draw_patch_node_fields(
                     ui.small("Choose a scanned VST3 instrument or enter its name.");
                     changed |=
                         draw_plugin_picker(ui, value, id, shared, PluginPickerFilter::Instrument);
+                    draw_vst_editor_buttons(ui, value, shared, patch_message);
                 }
                 InstrumentKind::Graph => {
                     ui.small("KabelSalat expression");
@@ -1397,7 +1410,11 @@ fn draw_patch_node_fields(
                 InstrumentKind::Csound => {
                     ui.small("Pick an ORC from disk, then enter its instrument name.");
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Load ORC from disk…").clicked() {
+                        if ui
+                            .button("Load ORC…")
+                            .on_hover_text("Load an ORC file from disk.")
+                            .clicked()
+                        {
                             start_orc_picker(folder_picker, id, params);
                         }
                         if let Some(path) = orc_file.as_deref() {
@@ -1450,6 +1467,7 @@ fn draw_patch_node_fields(
                     ExpressionSignal::Midi => "MIDI / pattern",
                     ExpressionSignal::Audio => "Audio",
                 })
+                .width(PATCH_NODE_WIDTH - 32.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(signal, ExpressionSignal::Midi, "MIDI / pattern");
                     ui.selectable_value(signal, ExpressionSignal::Audio, "Audio");
@@ -1470,6 +1488,7 @@ fn draw_patch_node_fields(
             ui.small("Scanned effect name");
             ui.small("The list includes all scanned plugins; choose one that accepts audio input.");
             changed |= draw_plugin_picker(ui, plugin, id, shared, PluginPickerFilter::Effect);
+            draw_vst_editor_buttons(ui, plugin, shared, patch_message);
             ui.small("Optional Rustel parameter object");
             changed |= ui
                 .add(
@@ -1484,6 +1503,47 @@ fn draw_patch_node_fields(
         }
     }
     changed
+}
+
+fn draw_vst_editor_buttons(ui: &mut egui::Ui, plugin: &str, shared: &Shared, message: &mut String) {
+    let editors = shared
+        .vst_editors
+        .lock()
+        .iter()
+        .filter(|editor| editor.name.eq_ignore_ascii_case(plugin.trim()))
+        .cloned()
+        .collect::<Vec<_>>();
+    ui.horizontal_wrapped(|ui| {
+        if editors.len() <= 1 {
+            if ui.button("Open editor").on_hover_text(
+                "Open the VST3's own controls for the playing instance. Evaluate this Patch first.",
+            ).clicked() {
+                if let Some(editor) = editors.first() {
+                    shared.open_vst_plugin_editor(editor);
+                    *message = "Opening this VST3's own editor…".into();
+                } else {
+                    *message = "Evaluate this Patch first. Editor controls are available for live VST instruments and effects, not pre-rendered Csound or captured-MIDI phrases.".into();
+                }
+            }
+        } else {
+            ui.menu_button("Open editor…", |ui| {
+                ui.small("This plugin is used more than once. Choose its playing instance.");
+                for (index, editor) in editors.iter().enumerate() {
+                    let role = if editor.slot.stage == 4 { "instrument" } else { "effect" };
+                    if ui.button(format!("{} · {role} · {}", index + 1, editor.name)).clicked() {
+                        shared.open_vst_plugin_editor(editor);
+                        *message = "Opening the selected VST3 instance…".into();
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+        if !editors.is_empty() && ui.small_button("Hide").clicked() {
+            for editor in &editors {
+                editor.close();
+            }
+        }
+    });
 }
 
 fn draw_plugin_picker(
@@ -1512,7 +1572,7 @@ fn draw_plugin_picker(
             selected.clone()
         });
     let mut changed = false;
-    egui::ComboBox::from_id_salt(("rustel-patch-plugin", id))
+    let response = egui::ComboBox::from_id_salt(("rustel-patch-plugin", id))
         .selected_text(selected_label)
         .width(PATCH_NODE_WIDTH - 34.0)
         .show_ui(ui, |ui| {
@@ -1536,12 +1596,16 @@ fn draw_plugin_picker(
                 }
             }
         });
+    response
+        .response
+        .on_hover_text(format!("Full plugin name: {selected}"));
     changed |= ui
         .add(
             TextEdit::singleline(selected)
                 .hint_text("Plugin name")
                 .desired_width(PATCH_NODE_WIDTH - 32.0),
         )
+        .on_hover_text(format!("Full plugin name: {selected}"))
         .changed();
     if available_count == 0 {
         ui.small(filter.empty_message());
@@ -2507,13 +2571,14 @@ fn set_trusted_orchestra_root_value(folder: &std::path::Path, params: &RustelPar
 #[cfg(test)]
 mod vst_code_generation_tests {
     use super::{
-        PluginPickerFilter, find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter,
-        list_orc_files, next_open_patch_position, orc_picker_start_directory,
-        plugin_category_group, plugin_example, plugin_matches_search, plugin_midi_example,
-        plugin_midi_target_example, plugin_picker_label, plugin_picker_matches,
-        portable_orc_reference, rebase_portable_orc_references, replace_char_range,
-        resolved_orc_path, should_use_portable_orchestra_root, sort_vst_plugins,
-        text_at_char_range, trusted_orchestra_folder,
+        PATCH_NODE_COLLISION_HEIGHT, PATCH_NODE_COLUMN_STEP, PATCH_NODE_WIDTH, PluginPickerFilter,
+        find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter, list_orc_files,
+        next_open_patch_position, orc_picker_start_directory, plugin_category_group,
+        plugin_example, plugin_matches_search, plugin_midi_example, plugin_midi_target_example,
+        plugin_picker_label, plugin_picker_matches, portable_orc_reference,
+        rebase_portable_orc_references, replace_char_range, resolved_orc_path,
+        should_use_portable_orchestra_root, sort_vst_plugins, text_at_char_range,
+        trusted_orchestra_folder,
     };
     use crate::{
         engine::{VstParameterChoice, VstPluginEntry},
@@ -2763,7 +2828,36 @@ mod vst_code_generation_tests {
         let middle_node = graph.nodes[1].id;
         assert!(graph.remove_node(middle_node));
 
-        assert_eq!(next_open_patch_position(&graph), [192.0, 24.0]);
+        assert_eq!(PATCH_NODE_WIDTH, 112.0);
+        assert!(1.0 - PATCH_NODE_WIDTH / 158.0 > 0.29);
+        assert_eq!(PATCH_NODE_COLUMN_STEP, 132.0);
+        let candidate = next_open_patch_position(&graph);
+        assert_eq!(candidate, [146.0, 24.0]);
+        assert!(graph.nodes.iter().all(|node| {
+            candidate[0] >= node.position[0] + PATCH_NODE_WIDTH + 12.0
+                || candidate[0] + PATCH_NODE_WIDTH + 12.0 <= node.position[0]
+                || candidate[1] >= node.position[1] + PATCH_NODE_COLLISION_HEIGHT
+                || candidate[1] + PATCH_NODE_COLLISION_HEIGHT <= node.position[1]
+        }));
+    }
+
+    #[test]
+    fn long_plugin_names_keep_their_full_text_available_on_hover() {
+        let long_name = "A Very Long VST3 Instrument Name That Exceeds The Block Width";
+        let plugin = VstPluginEntry {
+            key: "plugin".into(),
+            name: long_name.into(),
+            bundle: std::path::PathBuf::new(),
+            vendor: String::new(),
+            categories: "Instrument|Synth".into(),
+            instrument: true,
+            display_label: String::new(),
+            midi_source: false,
+            order: 0,
+        };
+        let label = plugin_picker_label(&plugin, PluginPickerFilter::Instrument);
+        assert!(label.contains(long_name));
+        assert_eq!(PATCH_NODE_WIDTH - 34.0, 78.0);
     }
 
     #[test]

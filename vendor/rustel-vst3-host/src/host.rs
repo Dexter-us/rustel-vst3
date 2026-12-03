@@ -48,13 +48,7 @@ pub struct LiveMidiInsert {
 }
 
 impl LiveMidiInsert {
-    pub fn note_on(
-        &mut self,
-        channel: u8,
-        pitch: u8,
-        velocity: f32,
-        frame_offset: u32,
-    ) -> bool {
+    pub fn note_on(&mut self, channel: u8, pitch: u8, velocity: f32, frame_offset: u32) -> bool {
         self.copy
             .queue_live_midi(channel, pitch, velocity, frame_offset, true)
     }
@@ -1704,6 +1698,54 @@ pub struct Host {
     shared: Arc<Shared>,
 }
 
+/// Access to one processor's own editor. Cloning this never creates a
+/// second plugin instance. Window calls are queued to its plugin thread.
+#[derive(Clone)]
+pub struct PluginEditor {
+    host: Host,
+    cell: Weak<CopyState>,
+    pub name: String,
+    pub slot: InsertSlot,
+}
+
+impl PluginEditor {
+    pub fn open(&self) -> mpsc::Receiver<Result<(), String>> {
+        let (send, receive) = mpsc::sync_channel(1);
+        let cell = self.cell.clone();
+        let title = self.name.clone();
+        self.host.enqueue(move || {
+            let result = match cell.upgrade() {
+                Some(cell) if !cell.ended.load(Ordering::Acquire) => {
+                    crate::editor::open(cell.editor_id.load(Ordering::Acquire), &title)
+                }
+                _ => Err("This plugin instance has ended. Evaluate the Patch again.".into()),
+            };
+            let _ = send.send(result);
+        });
+        receive
+    }
+
+    pub fn close(&self) {
+        let cell = self.cell.clone();
+        self.host.enqueue(move || {
+            if let Some(cell) = cell.upgrade() {
+                crate::editor::close(cell.editor_id.load(Ordering::Acquire));
+            }
+        });
+    }
+
+    /// Destroys the view, but not the audio processor. Use this when a
+    /// Patch or Rustel itself is being retired rather than merely hidden.
+    pub fn dispose(&self) -> mpsc::Receiver<()> {
+        let cell = self.cell.clone();
+        self.host.enqueue(move || {
+            if let Some(cell) = cell.upgrade() {
+                crate::editor::dispose(cell.editor_id.load(Ordering::Acquire));
+            }
+        })
+    }
+}
+
 impl Default for Host {
     fn default() -> Self {
         Self::new()
@@ -1725,7 +1767,17 @@ impl Host {
                 // The thread ends when the host and every plugin are gone.
                 // Each job of the front lane runs before the next job of the
                 // line.
-                for job in work {
+                loop {
+                    crate::editor::pump();
+                    #[cfg(windows)]
+                    let timeout = Duration::from_millis(8);
+                    #[cfg(not(windows))]
+                    let timeout = Duration::from_secs(1);
+                    let job = match work.recv_timeout(timeout) {
+                        Ok(job) => job,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
                     loop {
                         let first = locked(&lane).pop_front();
                         let Some(first) = first else {
@@ -3148,6 +3200,20 @@ impl Host {
         }
     }
 
+    /// Returns editor access only for the exact copy already handed to the
+    /// caller's audio engine. No name-based lookup across DAW instances.
+    pub fn editor_for(&self, key: InsertKey, rate: u32, slot: InsertSlot) -> Option<PluginEditor> {
+        let state = self.state();
+        let cell = state.taken.get(&(key, rate, slot))?;
+        let name = state.entries.get(row_of(key.plugin)?)?.name.clone();
+        Some(PluginEditor {
+            host: self.clone(),
+            cell: Arc::downgrade(cell),
+            name,
+            slot,
+        })
+    }
+
     /// The name, as [`Host::plugins`] lists it, of the plugin a score
     /// names: by its whole name, a part of it or its bundle name. The call
     /// loads nothing.
@@ -3329,17 +3395,40 @@ impl Host {
         slot: InsertSlot,
         wait: bool,
     ) -> Option<Box<dyn OrbitInsert>> {
+        self.insert_mode(key, sample_rate, slot, wait, false)
+    }
+
+    /// Builds a live copy synchronously on the producer thread, then lends
+    /// it to a preallocated backend. Unlike an offline copy, its controller
+    /// stays available for editing throughout playback.
+    pub fn insert_interactive(
+        &self,
+        key: InsertKey,
+        sample_rate: u32,
+        slot: InsertSlot,
+    ) -> Option<Box<dyn OrbitInsert>> {
+        self.insert_mode(key, sample_rate, slot, true, true)
+    }
+
+    fn insert_mode(
+        &self,
+        key: InsertKey,
+        sample_rate: u32,
+        slot: InsertSlot,
+        wait: bool,
+        interactive: bool,
+    ) -> Option<Box<dyn OrbitInsert>> {
         let build = (key, sample_rate, slot);
         let take = |state: &mut State| {
             state.rendering.remove(&build);
             match state.builds.remove(&build) {
                 Some(Build::Ready(mut copy)) => {
                     copy.set_any_thread(!state.on_audio_thread(key.plugin));
-                    state.took(copy.cell(), !wait);
+                    state.took(copy.cell(), !wait || interactive);
                     // The new copy of a copy that faulted takes over.
                     state.replace.retain(|pair| *pair != (slot, key));
                     self.set_replacing(state);
-                    if wait {
+                    if wait && !interactive {
                         return Some(copy as Box<dyn OrbitInsert>);
                     }
                     state.taken.retain(|_, cell| cell.place() != Place::Home);
@@ -3407,6 +3496,10 @@ impl Host {
                     state.took(copy.cell(), false);
                     state.replace.retain(|pair| *pair != (slot, key));
                     self.set_replacing(state);
+                    state
+                        .taken
+                        .retain(|_, cell| !cell.ended.load(Ordering::Acquire));
+                    state.taken.insert(build, copy.hold());
                     Some(LiveMidiInsert { copy })
                 }
                 Some(other) => {
@@ -4630,6 +4723,91 @@ fn build_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_changes_reach_only_the_attached_audio_copy() {
+        use vst3::Steinberg::Vst::{IComponentHandler, IComponentHandlerTrait};
+        use vst3::Steinberg::{kInvalidArgument, kResultOk};
+
+        let library_root =
+            std::env::temp_dir().join(format!("rustel-editor-fixture-{}", std::process::id()));
+        crate::test_fixture::install(&library_root);
+        let (root, host, plugin) = fixture_host("editor-audio");
+        let key = InsertKey { plugin, preset: 0 };
+        let slot = InsertSlot::effect(90001, 0);
+        let other_slot = InsertSlot::effect(90002, 0);
+        let mut effect = host
+            .insert_interactive(key, 48_000, slot)
+            .expect("live effect");
+        let mut other = host
+            .insert_interactive(key, 48_000, other_slot)
+            .expect("other effect");
+        let editor = host.editor_for(key, 48_000, slot).unwrap();
+        assert_eq!(editor.slot, slot);
+        let unavailable = editor
+            .open()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        #[cfg(windows)]
+        assert!(unavailable.contains("does not provide its own editor"));
+        #[cfg(not(windows))]
+        assert!(unavailable.contains("supported on Windows only"));
+        editor.close();
+        editor
+            .dispose()
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            host.editor_for(key, 48_000, InsertSlot::effect(1, 0))
+                .is_none()
+        );
+
+        let cell = host.state().taken[&(key, 48_000, slot)].clone();
+        let handler = crate::com::Handler::new(cell.clone());
+        let callback = handler.as_com_ref::<IComponentHandler>().unwrap();
+        // This is the callback made by the plugin's own editor, not a
+        // name-based update and not an edit to a second plugin copy.
+        assert_eq!(
+            unsafe { callback.performEdit(rustel_vst3_fixture::PARAM_GAIN, 0.25) },
+            kResultOk
+        );
+        assert_eq!(
+            unsafe { callback.performEdit(rustel_vst3_fixture::PARAM_GAIN, f64::NAN) },
+            kInvalidArgument
+        );
+        let mut left = [1.0; 64];
+        let mut right = [1.0; 64];
+        effect.process(&mut left, &mut right);
+        assert!(
+            left.iter()
+                .chain(&right)
+                .all(|value| (*value - 0.25).abs() < 0.0001)
+        );
+        left.fill(1.0);
+        right.fill(1.0);
+        other.process(&mut left, &mut right);
+        assert!(
+            left.iter()
+                .chain(&right)
+                .all(|value| (*value - 1.0).abs() < 0.0001)
+        );
+        effect.restore_params(0);
+        left.fill(1.0);
+        right.fill(1.0);
+        effect.process(&mut left, &mut right);
+        assert!(
+            left.iter()
+                .chain(&right)
+                .all(|value| (*value - 0.25).abs() < 0.0001)
+        );
+        drop((effect, other));
+        host.wait_idle();
+        host.shutdown(Duration::from_secs(2));
+        drop(host);
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(library_root);
+    }
 
     /// A part of a name finds the plugin with the part as whole words, then
     /// at the start of a word, before a shorter name with the part inside a

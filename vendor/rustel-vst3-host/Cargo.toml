@@ -11,6 +11,7 @@ description = "VST3 plugin host: finds, loads and runs plugins as orbit inserts"
 
 [dependencies]
 rustel-audio = { git = "https://github.com/tzfm/rustel.git", rev = "c60f974b4bc4f3e1fbb79d7982089aa15451b6fe" }
+crossbeam-queue = "0.3"
 # Rust bindings for the VST3 interfaces. They need no SDK at build time.
 vst3 = "0.3.0"
 libloading = "0.8"
@@ -18,3 +19,10 @@ libloading = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 notify = "8.2.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+rustel-vst3-fixture = { git = "https://github.com/tzfm/rustel.git", rev = "c60f974b4bc4f3e1fbb79d7982089aa15451b6fe" }
+rustel-audio = { git = "https://github.com/tzfm/rustel.git", rev = "c60f974b4bc4f3e1fbb79d7982089aa15451b6fe", features = ["test-support"] }

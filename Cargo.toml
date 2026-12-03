@@ -1,6 +1,6 @@
 [workspace]
 members = ["plugin", "xtask"]
-exclude = ["vendor/baseview"]
+exclude = ["vendor/baseview", "vendor/rustel-vst3-host"]
 resolver = "2"
 
 [workspace.package]

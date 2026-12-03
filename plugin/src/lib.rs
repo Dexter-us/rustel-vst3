@@ -138,7 +138,14 @@ impl Vst3Plugin for RustelPlugin {
         &[Vst3SubCategory::Instrument, Vst3SubCategory::Synth];
 }
 
+// The test fixture also exports a VST3 factory. Unit-test executables do
+// not export the production plugin entry points, avoiding duplicate symbols.
+#[cfg(not(test))]
 nih_export_vst3!(RustelPlugin);
+
+#[cfg(test)]
+#[path = "../../vendor/rustel-vst3-host/src/test_fixture.rs"]
+mod test_fixture;
 
 #[cfg(test)]
 mod metadata_tests {
