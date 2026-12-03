@@ -175,6 +175,8 @@ pub struct PatchNode {
     pub id: u64,
     pub position: [f32; 2],
     pub kind: PatchNodeKind,
+    #[serde(default)]
+    pub collapsed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -245,6 +247,7 @@ impl PatchGraph {
             id,
             position: [finite_position(position[0]), finite_position(position[1])],
             kind,
+            collapsed: false,
         });
         Ok(id)
     }
@@ -1350,9 +1353,19 @@ mod tests {
 
     #[test]
     fn patch_state_round_trips_and_keeps_connections() {
-        let graph = PatchGraph::default();
+        let mut graph = PatchGraph::default();
+        graph.nodes[0].collapsed = true;
         let saved = graph.to_json().expect("serialize patch");
         assert_eq!(PatchGraph::from_json(&saved).expect("restore patch"), graph);
+    }
+
+    #[test]
+    fn old_patch_nodes_default_to_expanded() {
+        let mut state = serde_json::to_value(PatchGraph::default()).expect("serialize patch");
+        let first_node = state["nodes"][0].as_object_mut().expect("node object");
+        first_node.remove("collapsed");
+        let restored = PatchGraph::from_json(&state.to_string()).expect("restore old patch");
+        assert!(!restored.nodes[0].collapsed);
     }
 
     #[test]

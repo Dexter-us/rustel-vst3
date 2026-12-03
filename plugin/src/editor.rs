@@ -907,7 +907,7 @@ fn draw_patch_editor(
     }
 
     ui.horizontal_wrapped(|ui| {
-        ui.small("Right-click to add blocks. Click an output, then a matching input to connect. Drag the ⋮⋮ handle to move a block; hold Space and drag the background to pan.");
+        ui.small("Right-click to add blocks. Click output, then matching input to connect. Drag anywhere on a title bar to move; click ▾ to collapse. Hold Space and drag the background to pan.");
         ui.label(RichText::new("MIDI").color(port_color(PortKind::Midi)));
         ui.label(RichText::new("Audio").color(port_color(PortKind::Audio)));
         if file_ui.patch_wire_from.is_some() && ui.small_button("Cancel cable").clicked() {
@@ -1094,25 +1094,36 @@ fn draw_patch_editor(
                     .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(83, 91, 108)))
                     .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
-                        ui.set_min_size(egui::vec2(
-                            PATCH_NODE_WIDTH - 12.0,
-                            PATCH_NODE_HEIGHT - 12.0,
-                        ));
+                        ui.set_min_size(egui::vec2(PATCH_NODE_WIDTH - 12.0, 0.0));
                         ui.spacing_mut().item_spacing = egui::vec2(5.0, 4.0);
                         let mut node_drag_delta = egui::Vec2::ZERO;
                         ui.horizontal(|ui| {
-                            let drag_width = (PATCH_NODE_WIDTH - 12.0 - 26.0).max(40.0);
+                            let collapse_label = if node.collapsed { "▸" } else { "▾" };
+                            if ui
+                                .small_button(collapse_label)
+                                .on_hover_text(if node.collapsed {
+                                    "Expand block"
+                                } else {
+                                    "Collapse block"
+                                })
+                                .clicked()
+                            {
+                                node.collapsed = !node.collapsed;
+                                actions.changed = true;
+                            }
+                            let drag_width = (ui.available_width() - 26.0).max(48.0);
                             let drag = ui
                                 .add_sized(
-                                    [drag_width, 20.0],
+                                    [drag_width, 28.0],
                                     egui::Label::new(
                                         RichText::new(format!("⋮⋮ {}", node.kind.title()))
                                             .strong()
+                                            .size(12.0)
                                             .color(Color32::from_rgb(202, 187, 246)),
                                     )
-                                    .sense(egui::Sense::drag()),
+                                    .sense(egui::Sense::click_and_drag()),
                                 )
-                                .on_hover_text("Drag anywhere across this header to move the block");
+                                .on_hover_text("Drag anywhere across the title bar to move the block");
                             if drag.dragged() {
                                 node_drag_delta = drag.drag_delta();
                             }
@@ -1127,23 +1138,25 @@ fn draw_patch_editor(
                                 (node.position[1] + node_drag_delta.y).clamp(-4096.0, 4096.0);
                             actions.changed = true;
                         }
-                        ui.separator();
-                        egui::ScrollArea::vertical()
-                            .id_salt(("rustel-patch-node-fields", id))
-                            .max_height(PATCH_NODE_CONTENT_HEIGHT)
-                            .show(ui, |ui| {
-                                actions.changed |= draw_patch_node_fields(
-                                    ui,
-                                    &mut node.kind,
-                                    id,
-                                    shared,
-                                    &mut file_ui.folder_picker,
-                                    params,
-                                    &mut file_ui.patch_message,
-                                    midi_input_connected,
-                                );
-                            });
-                        ui.add_space(4.0);
+                        if !node.collapsed {
+                            ui.separator();
+                            egui::ScrollArea::vertical()
+                                .id_salt(("rustel-patch-node-fields", id))
+                                .max_height(PATCH_NODE_CONTENT_HEIGHT)
+                                .show(ui, |ui| {
+                                    actions.changed |= draw_patch_node_fields(
+                                        ui,
+                                        &mut node.kind,
+                                        id,
+                                        shared,
+                                        &mut file_ui.folder_picker,
+                                        params,
+                                        &mut file_ui.patch_message,
+                                        midi_input_connected,
+                                    );
+                                });
+                            ui.add_space(4.0);
+                        }
                         ui.horizontal(|ui| {
                             if let Some(input) = node.kind.input_kind() {
                                 let connected = file_ui
@@ -1246,12 +1259,19 @@ fn draw_patch_editor(
             Err(error) => file_ui.patch_message = error,
         }
     }
+    let wire_painter = ui
+        .ctx()
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("rustel-patch-wires"),
+        ))
+        .with_clip_rect(canvas_rect);
     for wire in &file_ui.patch_graph.connections {
         if let (Some((_, Some(from))), Some((Some(to), _))) = (
             port_positions.get(&wire.source),
             port_positions.get(&wire.target),
         ) {
-            painter.arrow(
+            wire_painter.arrow(
                 *from,
                 *to - *from,
                 egui::Stroke::new(2.5_f32, port_color(wire.signal)),
@@ -1270,7 +1290,7 @@ fn draw_patch_editor(
             .find(|node| node.id == source_id)
             .and_then(|node| node.kind.output_kind())
             .unwrap_or(PortKind::Midi);
-        painter.line_segment([*from, to], egui::Stroke::new(1.5_f32, port_color(signal)));
+        wire_painter.line_segment([*from, to], egui::Stroke::new(1.5_f32, port_color(signal)));
     }
     changed
 }
