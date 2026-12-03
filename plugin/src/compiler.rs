@@ -51,6 +51,24 @@ pub enum LiveVstiCommand<'a> {
 
 pub type LiveVstiProcessor = Box<dyn for<'a> FnMut(LiveVstiCommand<'a>) -> bool + Send>;
 
+pub enum LiveCsoundCommand<'a> {
+    NoteOn {
+        event: crate::live_midi::LiveMidiEvent,
+        frame_offset: u32,
+    },
+    NoteOff {
+        event: crate::live_midi::LiveMidiEvent,
+        frame_offset: u32,
+    },
+    Render {
+        left: &'a mut [f32],
+        right: &'a mut [f32],
+    },
+    Reset,
+}
+
+pub type LiveCsoundProcessor = Box<dyn for<'a> FnMut(LiveCsoundCommand<'a>) -> bool + Send>;
+
 pub struct PreparedPlan {
     pub backend: ScalarBackend,
     pub notes: Vec<PreparedNote>,
@@ -61,6 +79,7 @@ pub struct PreparedPlan {
     pub rendered_source: Option<&'static str>,
     pub live_midi_plugin: Option<String>,
     pub live_vsti: Option<LiveVstiProcessor>,
+    pub live_csound: Option<LiveCsoundProcessor>,
     pub period_beats: f64,
     pub rendered_bpm: f64,
     pub sample_rate: u32,
@@ -692,21 +711,34 @@ pub fn compile(
                 "Live MIDI playback needs a valid tempo, phrase length, and sample rate.".into(),
             );
         }
-        let (synth, live_vsti) = match midi_target {
-            Some(HostedMidiTarget::Rustel(synth)) => (synth, None),
+        let (synth, live_vsti, live_csound) = match midi_target {
+            Some(HostedMidiTarget::Rustel(synth)) => (synth, None, None),
             Some(HostedMidiTarget::Vsti(target_name)) => {
                 crate::portable_vst::configure(vst3_folders, cancelled)?;
                 let live_vsti = prepare_live_vsti_target(&target_name, sample_rate, cancelled)?;
-                (RustelMidiSynth::Sine, Some(live_vsti))
+                (RustelMidiSynth::Sine, Some(live_vsti), None)
+            }
+            Some(HostedMidiTarget::Csound(target_name)) => {
+                if !allow_csound {
+                    return Err("Enable Csound support before routing live MIDI to Csound.".into());
+                }
+                let live_csound = crate::live_csound::prepare(
+                    &target_name,
+                    source,
+                    orchestra_root,
+                    sample_rate,
+                    cancelled,
+                )?;
+                (RustelMidiSynth::Sine, None, Some(live_csound))
             }
             Some(_) => {
                 return Err(
-                    "Free-running MIDI can target a Rustel synth or a hosted VSTi. Connect one of those instrument types."
+                    "Free-running MIDI can target a Rustel synth, hosted VSTi, or Csound instrument. Connect one of those instrument types."
                         .into(),
                 );
             }
             None => {
-                return Err("Choose a Rustel synth or hosted VSTi as the live MIDI target.".into());
+                return Err("Choose a Rustel synth, hosted VSTi, or Csound instrument as the live MIDI target.".into());
             }
         };
         return Ok(Box::new(PreparedPlan {
@@ -715,10 +747,15 @@ pub fn compile(
             rendered_phrase: None,
             midi_output_events: Vec::new(),
             hosted_midi_synth: synth,
-            requires_csound: false,
-            rendered_source: Some("Free-running MIDI VST3"),
+            requires_csound: live_csound.is_some(),
+            rendered_source: Some(if live_csound.is_some() {
+                "Free-running MIDI VST3 + Csound"
+            } else {
+                "Free-running MIDI VST3"
+            }),
             live_midi_plugin: Some(source_name.clone()),
             live_vsti,
+            live_csound,
             period_beats,
             rendered_bpm: bpm,
             sample_rate,
@@ -921,6 +958,7 @@ pub fn compile(
             }),
             live_midi_plugin: None,
             live_vsti: None,
+            live_csound: None,
             period_beats,
             rendered_bpm: bpm,
             sample_rate,
@@ -992,6 +1030,7 @@ pub fn compile(
         rendered_source: None,
         live_midi_plugin: None,
         live_vsti: None,
+        live_csound: None,
         period_beats,
         rendered_bpm: bpm,
         sample_rate,
@@ -1086,7 +1125,26 @@ mod midi_routing_tests {
             Err(error) => error,
             Ok(_) => panic!("live sample target should be rejected"),
         };
-        assert!(error.contains("Rustel synth or a hosted VSTi"));
+        assert!(error.contains("Rustel synth, hosted VSTi, or Csound"));
+    }
+
+    #[test]
+    fn live_csound_target_requires_native_csound_permission() {
+        let error = match compile(
+            "// LIVE MIDI SOURCE: \"MIDI Generator\"\n// MIDI target: csound \"fm_voice\"",
+            48_000,
+            120.0,
+            2,
+            4,
+            false,
+            "",
+            "",
+            &AtomicBool::new(false),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("live Csound must require explicit permission"),
+        };
+        assert!(error.contains("Enable Csound support"));
     }
 
     #[test]

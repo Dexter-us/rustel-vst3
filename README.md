@@ -18,7 +18,7 @@ The source passes `cargo check --workspace --locked` on Linux with Rust 1.98.1. 
 - Scan the standard Windows VST3 folders and browse to add extra plugin folders without changing Windows environment settings. The bundled scan helper runs without a console window.
 - Accept DAW MIDI note-on/off and velocity input; MIDI notes use the first basic oscillator sound in the active score.
 - Capture note-on/off and velocity from hosted VST3 MIDI generators/processors and route phrase-rendered output to Rustel synths, samples, wavetables, KabelSalat graphs, Csound instruments, or hosted VSTi plugins.
-- Open a free-running MIDI VST3 generator in the separate `RustelMidiHost.exe` companion window and stream its notes live to a Rustel synth or any scanned VSTi instrument in Patch.
+- Open a free-running MIDI VST3 generator in the separate `RustelMidiHost.exe` companion window and stream its notes live to Rustel synths, scanned VSTi instruments, or Csound instruments in Patch.
 - Play stereo audio following DAW play/stop, tempo, song position, and loop jumps.
 - Select **1–64 phrase cycles** and **1–16 quarter-note beats per cycle**. Defaults: 16 cycles, four beats per cycle.
 - Save the draft, last accepted score, phrase settings, gain, transport options, and window state inside the DAW project.
@@ -35,7 +35,9 @@ This design keeps JavaScript, queries, allocation, plugin loading, and score-res
 
 Phrase-rendered hosted MIDI routing is bounded to the prepared phrase. It currently carries note-on, note-off, and velocity only; MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Built-in Rustel targets include the four oscillator waveforms, supersaw, pulse, SBD, noise colors, bytebeat, ZzFX, and one; sample, wavetable, KabelSalat graph, Csound, and hosted VSTi targets are supported for phrase-rendered MIDI.
 
-Free-running MIDI streaming is a separate mode: leave the MIDI Source input unconnected, connect it to a Rustel synth node, generate the Patch, and press **Evaluate**. Then select **Open MIDI VST editor**. The plugin's own GUI opens in a separate window and starts streaming automatically; closing it stops the stream. Live streaming currently targets Rustel synth nodes only; use a Note Pattern for other instrument families. The companion host runs on its own audio clock and does not follow the DAW's transport or tempo.
+Free-running MIDI streaming is a separate mode: leave the MIDI Source input unconnected, connect it to a Rustel synth, scanned VSTi, or Csound instrument node, generate the Patch, and press **Evaluate**. For Csound, choose an `.orc` file and instrument name, then enable **Allow native Csound**. Select **Open MIDI VST editor** on the MIDI source; its own editor opens in a separate window and starts streaming automatically. Closing it stops the stream. The companion host runs on its own audio clock and does not follow the DAW's transport or tempo.
+
+Live Csound routes carry note-on, note-off, velocity, and channel. Custom ORC instruments receive the MIDI note number in `p4`, velocity in `p5` (0–127), and channel in `p6` (1–16); the built-in Rustel Csound presets receive frequency in `p4` and velocity-scaled level in `p5`. Rustel tracks up to 64 simultaneous voices and releases the matching Csound voice on note-off. MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Live Csound has a 1,024-frame preparation lead (about 21 ms at 48 kHz); use release-aware envelopes in custom ORCs for smooth note tails.
 
 Notes and gates follow DAW tempo without pitch shifting. Tempo-dependent effect settings are re-prepared in the background, so those settings can briefly lag a tempo change. DAW transport overrides score `setcps`/`setcpm`. Seeking and loop jumps reset sounding voices; sustained notes that began before the new position are not reconstructed.
 
@@ -128,7 +130,7 @@ Click an output port, then a compatible input port to connect the blocks. Amber 
 
 **Generate Code** checks the patch and replaces the current score draft with ordinary Rustel code. Review that code in **Score** and press **Evaluate** to run it. The patch graph is stored in the DAW project state. This is one-way generation: handwritten score code is not converted back into blocks.
 
-A hosted MIDI VST source can feed one compatible instrument target in a score: a Rustel synth, sample, wavetable, KabelSalat graph, Csound instrument, or hosted VSTi. The current renderer does not apply a downstream audio effect to that separately rendered MIDI-target branch. For an ordinary audio-effect chain, connect a note pattern to an instrument, then connect the instrument's audio output through a VST3 effect to Audio output.
+A hosted MIDI VST source can feed one compatible instrument target in a score: a Rustel synth, sample, wavetable, KabelSalat graph, Csound instrument, or hosted VSTi. A free-running MIDI source can also drive a Csound instrument live using the Patch workflow above. The current phrase renderer does not apply a downstream audio effect to its separately rendered MIDI-target branch. For an ordinary audio-effect chain, connect a note pattern to an instrument, then connect the instrument's audio output through a VST3 effect to Audio output.
 
 Example patch output for an ordinary VSTi/effect chain:
 

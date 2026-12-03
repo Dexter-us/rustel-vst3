@@ -1173,6 +1173,48 @@ mod tests {
     }
 
     #[test]
+    fn free_running_midi_source_can_target_a_portable_csound_orc() {
+        let mut graph = PatchGraph::default();
+        graph.nodes.clear();
+        graph.connections.clear();
+        let source = graph
+            .add_node(
+                PatchNodeKind::MidiVst {
+                    plugin: "Logo MIDI".into(),
+                    is_effect: true,
+                },
+                [20.0, 24.0],
+            )
+            .expect("MIDI source");
+        let target = graph
+            .add_node(
+                PatchNodeKind::Instrument {
+                    instrument: InstrumentKind::Csound,
+                    value: "fm_bass".into(),
+                    orc_file: Some("fm-bass.orc".into()),
+                },
+                [220.0, 24.0],
+            )
+            .expect("Csound instrument");
+        let output = graph
+            .add_node(PatchNodeKind::Output, [420.0, 24.0])
+            .expect("output");
+        graph.connect(source, target).expect("MIDI to Csound");
+        graph.connect(target, output).expect("Csound to output");
+
+        let scores = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Scores");
+        let code = graph
+            .generate_code_with_orchestra_root(&scores.to_string_lossy())
+            .expect("portable Csound patch generates");
+        assert!(code.contains("// LIVE MIDI SOURCE: \"Logo MIDI\""));
+        assert!(code.contains("// MIDI target: csound \"fm_bass\""));
+        assert!(code.contains("await loadOrc(\"local:fm-bass.orc\");"));
+    }
+
+    #[test]
     fn hosted_midi_can_target_every_supported_instrument_family() {
         let targets = [
             (InstrumentKind::RustelSynth, "sine", "rustel \"sine\""),

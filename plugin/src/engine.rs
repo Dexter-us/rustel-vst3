@@ -333,6 +333,9 @@ impl Engine {
             if let Some(live_vsti) = plan.live_vsti.as_mut() {
                 live_vsti(LiveVstiCommand::Reset);
             }
+            if let Some(live_csound) = plan.live_csound.as_mut() {
+                live_csound(compiler::LiveCsoundCommand::Reset);
+            }
         }
         self.frame = 0;
         self.expected_beat = None;
@@ -366,6 +369,11 @@ impl Engine {
                 && let Some(live_vsti) = old.live_vsti.as_mut()
             {
                 live_vsti(LiveVstiCommand::Reset);
+            }
+            if let Some(old) = self.plan.as_mut()
+                && let Some(live_csound) = old.live_csound.as_mut()
+            {
+                live_csound(compiler::LiveCsoundCommand::Reset);
             }
             if let Some(backend) = &mut self.hosted_midi_backend {
                 backend.reset_at(self.frame);
@@ -402,14 +410,26 @@ impl Engine {
             if let Some(backend) = &mut self.midi_backend {
                 backend.reset_at(self.frame);
             }
-            let live_vsti = self.plan.as_mut().and_then(|plan| plan.live_vsti.as_mut());
+            let (live_vsti, live_csound) = if let Some(plan) = self.plan.as_mut() {
+                (plan.live_vsti.as_mut(), plan.live_csound.as_mut())
+            } else {
+                (None, None)
+            };
             release_live_midi_notes(
                 &mut self.live_midi_notes,
                 &mut self.hosted_midi_backend,
                 live_vsti,
+                live_csound,
                 self.frame,
                 &self.shared.refused,
             );
+            if let Some(live_csound) = self
+                .plan
+                .as_mut()
+                .and_then(|plan| plan.live_csound.as_mut())
+            {
+                live_csound(compiler::LiveCsoundCommand::Reset);
+            }
         }
         self.was_enabled = enabled;
         let start_beat = if follow {
@@ -472,6 +492,11 @@ impl Engine {
             .plan
             .as_ref()
             .is_some_and(|plan| plan.live_vsti.is_some());
+        let live_csound_enabled = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| plan.live_csound.is_some())
+            && self.params.allow_csound.value();
         let live_midi_connected = self
             .shared
             .live_midi
@@ -479,14 +504,26 @@ impl Engine {
             .is_some_and(LiveMidiBridge::is_connected)
             && live_midi_enabled;
         if self.live_midi_connected && !live_midi_connected {
-            let live_vsti = self.plan.as_mut().and_then(|plan| plan.live_vsti.as_mut());
+            let (live_vsti, live_csound) = if let Some(plan) = self.plan.as_mut() {
+                (plan.live_vsti.as_mut(), plan.live_csound.as_mut())
+            } else {
+                (None, None)
+            };
             release_live_midi_notes(
                 &mut self.live_midi_notes,
                 &mut self.hosted_midi_backend,
                 live_vsti,
+                live_csound,
                 self.frame,
                 &self.shared.refused,
             );
+            if let Some(live_csound) = self
+                .plan
+                .as_mut()
+                .and_then(|plan| plan.live_csound.as_mut())
+            {
+                live_csound(compiler::LiveCsoundCommand::Reset);
+            }
         }
         self.live_midi_connected = live_midi_connected;
         while offset < count {
@@ -495,8 +532,11 @@ impl Engine {
             let mut midi_pcm = [0.0_f32; 128];
             let mut hosted_midi_pcm = [0.0_f32; 128];
             let mut live_vsti_pcm = [0.0_f32; 128];
+            let mut live_csound_pcm = [0.0_f32; 128];
             let mut live_vsti_left = [0.0_f32; 64];
             let mut live_vsti_right = [0.0_f32; 64];
+            let mut live_csound_left = [0.0_f32; 64];
+            let mut live_csound_right = [0.0_f32; 64];
             let block_end = offset + frames;
             let mut source_midi_sample_offset = 0u32;
             if let Some(bridge) = &self.shared.live_midi {
@@ -508,7 +548,11 @@ impl Engine {
                     let frame_offset =
                         source_midi_sample_offset.min(frames.saturating_sub(1) as u32);
                     source_midi_sample_offset = source_midi_sample_offset.saturating_add(1);
-                    let live_vsti = self.plan.as_mut().and_then(|plan| plan.live_vsti.as_mut());
+                    let (live_vsti, live_csound) = if let Some(plan) = self.plan.as_mut() {
+                        (plan.live_vsti.as_mut(), plan.live_csound.as_mut())
+                    } else {
+                        (None, None)
+                    };
                     let queued = route_live_midi_event(
                         event,
                         enabled,
@@ -516,6 +560,7 @@ impl Engine {
                         frame_offset,
                         &mut self.hosted_midi_backend,
                         live_vsti,
+                        live_csound,
                         midi_style,
                         hosted_midi_synth,
                     );
@@ -693,6 +738,23 @@ impl Engine {
                     self.shared.refused.fetch_add(1, Ordering::Relaxed);
                 }
             }
+            let csound_submitted = live_csound_enabled
+                && self
+                    .plan
+                    .as_mut()
+                    .and_then(|plan| plan.live_csound.as_mut())
+                    .is_some_and(|processor| {
+                        processor(compiler::LiveCsoundCommand::Render {
+                            left: &mut live_csound_left[..frames],
+                            right: &mut live_csound_right[..frames],
+                        })
+                    });
+            if csound_submitted {
+                for index in 0..frames {
+                    live_csound_pcm[index * 2] = live_csound_left[index];
+                    live_csound_pcm[index * 2 + 1] = live_csound_right[index];
+                }
+            }
             for index in 0..frames {
                 let target = if playing { 1.0 } else { 0.0 };
                 let step = (self.sample_rate * 0.005).recip() as f32;
@@ -705,7 +767,8 @@ impl Engine {
                         + midi_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
                     let value = value
                         + hosted_midi_pcm[index * 2 + channel.min(1)] * (gain * self.gate)
-                        + live_vsti_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
+                        + live_vsti_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate)
+                        + live_csound_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
                     // Contain a failed DSP voice instead of passing NaN to a DAW.
                     let value = if value.is_finite() { value } else { 0.0 };
                     channels[channel][offset + index] = value;
@@ -730,9 +793,11 @@ fn route_live_midi_event(
     frame_offset: u32,
     backend: &mut Option<ScalarBackend>,
     live_vsti: Option<&mut LiveVstiProcessor>,
+    live_csound: Option<&mut compiler::LiveCsoundProcessor>,
     midi_style: (Waveform, Envelope),
     synth: RustelMidiSynth,
 ) -> bool {
+    let mut live_csound = live_csound;
     match event {
         LiveMidiEvent::NoteOn {
             channel,
@@ -744,6 +809,15 @@ fn route_live_midi_event(
                     channel,
                     note,
                     velocity: velocity.clamp(0.0, 1.0),
+                    frame_offset,
+                })
+            } else if let Some(processor) = live_csound.as_deref_mut() {
+                processor(compiler::LiveCsoundCommand::NoteOn {
+                    event: LiveMidiEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity: velocity.clamp(0.0, 1.0),
+                    },
                     frame_offset,
                 })
             } else {
@@ -765,6 +839,11 @@ fn route_live_midi_event(
                     note,
                     frame_offset,
                 })
+            } else if let Some(processor) = live_csound {
+                processor(compiler::LiveCsoundCommand::NoteOff {
+                    event: LiveMidiEvent::NoteOff { channel, note },
+                    frame_offset,
+                })
             } else {
                 queue_midi_release(backend, channel, note, frame)
             }
@@ -776,10 +855,12 @@ fn release_live_midi_notes(
     notes: &mut [[bool; 128]; 16],
     backend: &mut Option<ScalarBackend>,
     live_vsti: Option<&mut LiveVstiProcessor>,
+    live_csound: Option<&mut compiler::LiveCsoundProcessor>,
     frame: u64,
     refused: &AtomicU64,
 ) {
     let mut live_vsti = live_vsti;
+    let mut live_csound = live_csound;
     for (channel, active_notes) in notes.iter_mut().enumerate() {
         for (note, active) in active_notes.iter_mut().enumerate() {
             if *active {
@@ -787,6 +868,14 @@ fn release_live_midi_notes(
                     processor(LiveVstiCommand::NoteOff {
                         channel: channel as u8,
                         note: note as u8,
+                        frame_offset: 0,
+                    })
+                } else if let Some(processor) = live_csound.as_deref_mut() {
+                    processor(compiler::LiveCsoundCommand::NoteOff {
+                        event: LiveMidiEvent::NoteOff {
+                            channel: channel as u8,
+                            note: note as u8,
+                        },
                         frame_offset: 0,
                     })
                 } else {
@@ -1125,6 +1214,7 @@ mod midi_tests {
             3,
             &mut backend,
             Some(&mut processor),
+            None,
             style,
             RustelMidiSynth::Sine,
         ));
@@ -1138,6 +1228,7 @@ mod midi_tests {
             4,
             &mut backend,
             Some(&mut processor),
+            None,
             style,
             RustelMidiSynth::Sine,
         ));

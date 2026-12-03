@@ -2,6 +2,7 @@
 mod compiler;
 mod editor;
 mod engine;
+mod live_csound;
 mod live_midi;
 mod midi_host;
 mod params;

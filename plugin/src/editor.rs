@@ -231,7 +231,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         );
                     }
                 });
-                ui.small("Score-based MIDI phrases repeat; free-running MIDI sources can stream into Rustel synths or hosted VSTi instruments.");
+                ui.small("Free-running MIDI can target Rustel synths, scanned VSTi instruments, or Csound instruments.");
                 ui.small("DAW MIDI uses the score's first oscillator sound, or sine by default.");
                 ui.add_space(6.0);
             });
@@ -1326,7 +1326,8 @@ fn draw_patch_node_fields(
                 ui.small("The connected Note Pattern drives this MIDI processor.");
             } else {
                 ui.small("Leave the MIDI input unconnected to run a free-running generator.");
-                ui.small("Connect the MIDI source to a Rustel synth or scanned VSTi instrument.");
+                ui.small("Connect it to a Rustel synth, scanned VSTi, or Csound instrument.");
+                ui.small("For Csound, load an ORC and enable Allow native Csound.");
                 ui.small("The VST editor opens by itself; streaming starts automatically.");
                 if ui.button("Open MIDI VST editor").clicked() {
                     let entry = shared

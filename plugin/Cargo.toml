@@ -15,6 +15,7 @@ nih_plug.workspace = true
 nih_plug_egui.workspace = true
 rustel-engine.workspace = true
 rustel-runtime.workspace = true
+rustel-csound.workspace = true
 crossbeam-queue = "0.3"
 parking_lot = "0.12"
 copypasta = { version = "0.10", default-features = false, features = ["x11"] }
