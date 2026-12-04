@@ -681,6 +681,7 @@ public:
                     Timer::callAfterDelay(300, [this] { quit(); });
                 }
             );
+            writeStatus(config.statusPath, true, "The plugin editor window is ready.");
         }
         catch (const std::exception& exception)
         {

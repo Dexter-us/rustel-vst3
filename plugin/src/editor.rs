@@ -914,6 +914,18 @@ fn draw_patch_editor(
             file_ui.patch_wire_from = None;
         }
     });
+    if let Some(result) = shared.poll_live_midi_editor_startup() {
+        file_ui.patch_message = match result {
+            Ok(true) => {
+                "The MIDI VST editor window is open and streaming to the active Patch target."
+                    .into()
+            }
+            Ok(false) => {
+                "The MIDI VST editor window is open. MIDI will route when a Patch using this source and target is active.".into()
+            }
+            Err(error) => error,
+        };
+    }
     if let Some(result) = shared.poll_vst_editor_result() {
         file_ui.patch_message = match result {
             Ok(()) => "Plugin editor opened. Its controls change this Patch's playing instance. Close the window to hide it; Open editor shows it again.".into(),
@@ -1350,11 +1362,8 @@ fn draw_patch_node_fields(
                     match entry {
                         Some(entry) => match shared.open_live_midi_editor(&entry) {
                             Ok(()) => {
-                                *patch_message = if shared.live_midi_route_active(&entry.name) {
-                                    "The MIDI VST editor opened and is streaming to the active Patch target. Close it to stop.".into()
-                                } else {
-                                    "The MIDI VST editor opened. MIDI will route when a Patch using this source and target is active.".into()
-                                };
+                                *patch_message =
+                                    "Starting the MIDI VST editor window; Rustel will report when it is ready.".into();
                             }
                             Err(error) => *patch_message = error,
                         },

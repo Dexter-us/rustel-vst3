@@ -86,6 +86,12 @@ pub struct VstParameterState {
     pub error: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct MidiHostStartupStatus {
+    ok: bool,
+    message: String,
+}
+
 pub struct Shared {
     pub status: Mutex<String>,
     pub vst_plugins: Mutex<Vec<VstPluginEntry>>,
@@ -99,10 +105,12 @@ pub struct Shared {
     pub live_midi_error: Option<String>,
     live_midi_plugin: Mutex<Option<String>>,
     midi_host_plugin: Mutex<Option<String>>,
+    midi_host_started: Mutex<Option<Instant>>,
     // Gate events if the open helper and active Patch refer to different sources.
     live_midi_route_matches: AtomicBool,
     midi_host_child: Mutex<Option<Child>>,
     midi_host_config: Mutex<Option<PathBuf>>,
+    midi_host_status: Mutex<Option<PathBuf>>,
     pub peak: AtomicF32,
     pub bpm: AtomicU64,
     pub beat: AtomicU64,
@@ -134,9 +142,11 @@ impl Shared {
             live_midi_error,
             live_midi_plugin: Mutex::new(None),
             midi_host_plugin: Mutex::new(None),
+            midi_host_started: Mutex::new(None),
             live_midi_route_matches: AtomicBool::new(false),
             midi_host_child: Mutex::new(None),
             midi_host_config: Mutex::new(None),
+            midi_host_status: Mutex::new(None),
             peak: AtomicF32::new(0.0),
             bpm: AtomicU64::new(120.0_f64.to_bits()),
             beat: AtomicU64::new(0.0_f64.to_bits()),
@@ -179,25 +189,93 @@ impl Shared {
                 Ok(Some(_)) => {
                     running.take();
                     self.set_midi_host_plugin(None);
-                    if let Some(config) = self.midi_host_config.lock().take() {
-                        let _ = std::fs::remove_file(config);
-                    }
+                    self.cleanup_midi_host_files();
                 }
                 Err(error) => {
                     return Err(format!("Could not check the MIDI VST editor: {error}"));
                 }
             }
         }
-        let (child, config_path) = crate::midi_host::launch(
+        let (child, config_path, status_path) = crate::midi_host::launch(
             &plugin.bundle,
             &plugin.name,
             bridge.port(),
             &bridge.token_hex(),
         )?;
         *self.midi_host_config.lock() = Some(config_path);
+        *self.midi_host_status.lock() = Some(status_path);
+        *self.midi_host_started.lock() = Some(Instant::now());
         self.set_midi_host_plugin(Some(plugin.name.clone()));
         *running = Some(child);
         Ok(())
+    }
+
+    fn cleanup_midi_host_files(&self) {
+        if let Some(path) = self.midi_host_config.lock().take() {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(path) = self.midi_host_status.lock().take() {
+            let _ = std::fs::remove_file(path);
+        }
+        self.midi_host_started.lock().take();
+    }
+
+    pub fn poll_live_midi_editor_startup(&self) -> Option<Result<bool, String>> {
+        let status_path = self.midi_host_status.lock().clone()?;
+        if let Ok(contents) = std::fs::read_to_string(&status_path)
+            && let Ok(status) = serde_json::from_str::<MidiHostStartupStatus>(&contents)
+        {
+            if status.ok {
+                self.midi_host_status.lock().take();
+                self.midi_host_started.lock().take();
+                let _ = std::fs::remove_file(status_path);
+                return Some(Ok(self.live_midi_route_matches.load(Ordering::Acquire)));
+            }
+
+            if let Some(mut child) = self.midi_host_child.lock().take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.set_midi_host_plugin(None);
+            self.cleanup_midi_host_files();
+            return Some(Err(status.message));
+        }
+
+        let mut running = self.midi_host_child.lock();
+        let child = running.as_mut()?;
+        match child.try_wait() {
+            Ok(None) => {
+                let timed_out = self
+                    .midi_host_started
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(30));
+                if !timed_out {
+                    return None;
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                running.take();
+                self.set_midi_host_plugin(None);
+                self.cleanup_midi_host_files();
+                Some(Err(
+                    "The MIDI host did not report its plugin window within 30 seconds. The plugin may have failed to load."
+                        .into(),
+                ))
+            }
+            Ok(Some(exit)) => {
+                running.take();
+                self.set_midi_host_plugin(None);
+                self.cleanup_midi_host_files();
+                Some(Err(format!(
+                    "The MIDI host exited before opening the plugin window (exit code: {:?}).",
+                    exit.code()
+                )))
+            }
+            Err(error) => Some(Err(format!(
+                "Could not check whether the MIDI VST window opened: {error}"
+            ))),
+        }
     }
 
     fn set_active_live_midi_plugin(&self, plugin: Option<String>) {
@@ -216,11 +294,6 @@ impl Shared {
             live_midi_source_matches(active_plugin.as_deref(), plugin.as_deref()),
             Ordering::Release,
         );
-    }
-
-    pub fn live_midi_route_active(&self, plugin: &str) -> bool {
-        self.live_midi_route_matches.load(Ordering::Acquire)
-            && self.midi_host_plugin.lock().as_deref() == Some(plugin)
     }
 
     pub fn open_vst_plugin_editor(&self, editor: &rustel_vst_host::PluginEditor) {
@@ -279,6 +352,9 @@ impl Drop for Shared {
         }
         if let Some(config) = self.midi_host_config.get_mut().take() {
             let _ = std::fs::remove_file(config);
+        }
+        if let Some(status) = self.midi_host_status.get_mut().take() {
+            let _ = std::fs::remove_file(status);
         }
     }
 }

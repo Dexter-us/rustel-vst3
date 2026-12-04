@@ -6,7 +6,7 @@ pub(crate) fn launch(
     plugin_name: &str,
     stream_port: u16,
     stream_token: &str,
-) -> Result<(Child, PathBuf), String> {
+) -> Result<(Child, PathBuf, PathBuf), String> {
     let helper = helper_path()?;
     if !helper.is_file() {
         return Err(format!(
@@ -22,12 +22,14 @@ pub(crate) fn launch(
         "rustel-midi-host-{}-{stream_port}.json",
         std::process::id()
     ));
+    let status_path = config_path.with_extension("status.json");
+    let _ = std::fs::remove_file(&status_path);
     let config = serde_json::json!({
         "plugin_path": bundle.to_string_lossy().into_owned(),
         "plugin_name": plugin_name,
         "input_midi_path": "",
         "output_midi_path": "",
-        "status_path": "",
+        "status_path": status_path.to_string_lossy(),
         "duration_seconds": 0,
         "ticks_per_beat": 480,
         "tempo_microseconds": 500000,
@@ -44,9 +46,10 @@ pub(crate) fn launch(
         .arg(&config_path)
         .spawn()
     {
-        Ok(child) => Ok((child, config_path)),
+        Ok(child) => Ok((child, config_path, status_path)),
         Err(error) => {
             let _ = std::fs::remove_file(&config_path);
+            let _ = std::fs::remove_file(&status_path);
             Err(format!("Could not open the MIDI VST editor: {error}"))
         }
     }
