@@ -1028,10 +1028,7 @@ fn draw_patch_editor(
             ui.close_menu();
         }
         if ui
-            .add_enabled(
-                midi_source_count > 0,
-                egui::Button::new("MIDI VST3 source"),
-            )
+            .add_enabled(midi_source_count > 0, egui::Button::new("MIDI VST3 source"))
             .clicked()
         {
             new_node = Some(PatchNodeKind::MidiVst {
