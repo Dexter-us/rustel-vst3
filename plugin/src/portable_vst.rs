@@ -89,6 +89,18 @@ fn user_folders_file() -> Option<PathBuf> {
 }
 
 pub fn configure(extra_folders: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    configure_scan(extra_folders, cancelled, false)
+}
+
+pub fn repair_scan(extra_folders: &str, cancelled: &AtomicBool) -> Result<(), String> {
+    configure_scan(extra_folders, cancelled, true)
+}
+
+fn configure_scan(
+    extra_folders: &str,
+    cancelled: &AtomicBool,
+    force_rescan: bool,
+) -> Result<(), String> {
     let _guard = CONFIGURE_LOCK
         .lock()
         .map_err(|_| "VST3 host setup lock was poisoned.".to_owned())?;
@@ -103,7 +115,11 @@ pub fn configure(extra_folders: &str, cancelled: &AtomicBool) -> Result<(), Stri
     rustel_runtime::vst::set_worker(worker, Vec::new());
     let folders = read_user_folders()?.unwrap_or_else(|| split_folders(extra_folders));
     rustel_runtime::vst::set_user_folders(folders);
-    rustel_runtime::vst::scan_in_background();
+    if force_rescan {
+        rustel_runtime::vst::rescan();
+    } else {
+        rustel_runtime::vst::scan_in_background();
+    }
 
     let host = rustel_runtime::vst::host();
     host.wait_idle();

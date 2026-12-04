@@ -932,6 +932,18 @@ fn draw_patch_editor(
             Err(error) => error,
         };
     }
+    if let Some(result) = shared.poll_vst_preview_editor_result() {
+        *shared.vst_preview_message.lock() = match result {
+            Ok(()) => {
+                "Preview editor opened. This separate copy does not change Patch playback.".into()
+            }
+            Err(error) => error,
+        };
+    }
+    let preview_message = shared.vst_preview_message.lock().clone();
+    if !preview_message.is_empty() {
+        ui.colored_label(Color32::LIGHT_BLUE, preview_message);
+    }
     if !file_ui.patch_message.is_empty() {
         ui.colored_label(Color32::LIGHT_RED, &file_ui.patch_message);
     }
@@ -1347,30 +1359,32 @@ fn draw_patch_node_fields(
                 ui.small("Leave the MIDI input unconnected to run a free-running generator.");
                 ui.small("Connect it to a Rustel synth, scanned VSTi, or Csound instrument.");
                 ui.small("For Csound, load an ORC and enable Allow native Csound.");
-                ui.small("The VST editor opens by itself; streaming starts automatically.");
-                if ui
-                    .button("Open MIDI")
-                    .on_hover_text("Open the MIDI VST editor; streaming starts automatically.")
-                    .clicked()
-                {
-                    let entry = shared
-                        .vst_plugins
-                        .lock()
-                        .iter()
-                        .find(|entry| entry.name == *plugin && entry.midi_source)
-                        .cloned();
-                    match entry {
-                        Some(entry) => match shared.open_live_midi_editor(&entry) {
-                            Ok(()) => {
-                                *patch_message =
-                                    "Starting the MIDI VST editor window; Rustel will report when it is ready.".into();
-                            }
-                            Err(error) => *patch_message = error,
-                        },
-                        None => {
+            }
+            ui.small(
+                "The MIDI editor opens independently; routing needs an active matching Patch.",
+            );
+            if ui
+                .button("Open MIDI")
+                .on_hover_text("Open the MIDI VST editor without wiring the Patch first.")
+                .clicked()
+            {
+                let entry = shared
+                    .vst_plugins
+                    .lock()
+                    .iter()
+                    .find(|entry| entry.name == *plugin && entry.midi_source)
+                    .cloned();
+                match entry {
+                    Some(entry) => match shared.open_live_midi_editor(&entry) {
+                        Ok(()) => {
                             *patch_message =
-                                "Mark this scanned plugin as a MIDI source, then rescan.".into();
+                                "Starting the MIDI VST editor window; Rustel will report when it is ready.".into();
                         }
+                        Err(error) => *patch_message = error,
+                    },
+                    None => {
+                        *patch_message =
+                            "Mark this scanned plugin as a MIDI source, then rescan.".into();
                     }
                 }
             }
@@ -1526,18 +1540,14 @@ fn draw_vst_editor_buttons(ui: &mut egui::Ui, plugin: &str, shared: &Shared, mes
         .cloned()
         .collect::<Vec<_>>();
     ui.horizontal_wrapped(|ui| {
-        if editors.len() <= 1 {
+        if editors.len() == 1 {
             if ui.button("Open editor").on_hover_text(
                 "Open the VST3's own controls for the playing instance. Evaluate this Patch first.",
             ).clicked() {
-                if let Some(editor) = editors.first() {
-                    shared.open_vst_plugin_editor(editor);
-                    *message = "Opening this VST3's own editor…".into();
-                } else {
-                    *message = "Evaluate this Patch first. Editor controls are available for live VST instruments and effects, not pre-rendered Csound or captured-MIDI phrases.".into();
-                }
+                shared.open_vst_plugin_editor(&editors[0]);
+                *message = "Opening this VST3's own editor…".into();
             }
-        } else {
+        } else if editors.len() > 1 {
             ui.menu_button("Open editor…", |ui| {
                 ui.small("This plugin is used more than once. Choose its playing instance.");
                 for (index, editor) in editors.iter().enumerate() {
@@ -1554,6 +1564,31 @@ fn draw_vst_editor_buttons(ui: &mut egui::Ui, plugin: &str, shared: &Shared, mes
             for editor in &editors {
                 editor.close();
             }
+        }
+        let preview_entry = shared
+            .vst_plugins
+            .lock()
+            .iter()
+            .find(|entry| entry.name.eq_ignore_ascii_case(plugin.trim()))
+            .cloned();
+        if let Some(entry) = preview_entry {
+            if ui
+                .button("Preview copy")
+                .on_hover_text(
+                    "Open a separate plugin instance before Patch wiring. Its changes do not affect Patch playback.",
+                )
+                .clicked()
+            {
+                shared.request_vst_preview(&entry);
+            }
+            if shared.has_vst_preview(&entry.key)
+                && ui.small_button("Close preview").clicked()
+            {
+                shared.close_vst_preview(&entry.key);
+            }
+        } else {
+            ui.add_enabled(false, egui::Button::new("Preview copy"))
+                .on_hover_text("Select a scanned VST3 to open its preview.");
         }
     });
 }
@@ -1967,6 +2002,33 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                     format!("MIDI index ({midi_source_count})"),
                 );
             });
+            if ui
+                .button("Repair plugin index")
+                .on_hover_text(
+                    "Force a fresh scan, hide missing bundles, and keep one best-loaded copy per plugin ID. Does not delete files or MIDI tags.",
+                )
+                .clicked()
+            {
+                shared.request_vst_repair();
+            }
+            ui.small("A full repair scan can take up to two hours. Plugin files and MIDI tags are preserved.");
+            if let Some(progress) = rustel_runtime::vst::scan_progress() {
+                let current_bundle = progress.read.saturating_add(1).min(progress.bundles);
+                ui.colored_label(
+                    Color32::LIGHT_BLUE,
+                    format!(
+                        "Scanning: {} — bundle {current_bundle}/{}",
+                        progress.plugin, progress.bundles
+                    ),
+                );
+            }
+            if !plugin_message.is_empty() {
+                ui.colored_label(Color32::LIGHT_BLUE, &plugin_message);
+            }
+            let preview_message = shared.vst_preview_message.lock().clone();
+            if !preview_message.is_empty() {
+                ui.colored_label(Color32::LIGHT_BLUE, preview_message);
+            }
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut file_ui.plugin_search)
@@ -2020,7 +2082,6 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if plugins.is_empty() {
-                        ui.colored_label(Color32::LIGHT_BLUE, &plugin_message);
                         ui.small("After scanning, open this list to browse all found instruments and effects.");
                     } else if visible_indices.is_empty()
                         && file_ui.plugin_directory_midi_only
@@ -2042,6 +2103,7 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                         for &index in &visible_indices {
                             draw_plugin_row(
                                 ui,
+                                shared,
                                 &mut plugins[index],
                                 &targets,
                                 index,
@@ -2094,6 +2156,7 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                                         for index in indices {
                                             draw_plugin_row(
                                                 ui,
+                                                shared,
                                                 &mut plugins[index],
                                                 &targets,
                                                 index,
@@ -2140,6 +2203,7 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
 
 fn draw_plugin_row(
     ui: &mut egui::Ui,
+    shared: &Shared,
     plugin: &mut crate::engine::VstPluginEntry,
     targets: &[crate::engine::VstPluginEntry],
     index: usize,
@@ -2153,7 +2217,8 @@ fn draw_plugin_row(
 ) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.strong(plugin_display_label(plugin));
+            ui.strong(plugin_display_label(plugin))
+                .on_hover_text(plugin.bundle.display().to_string());
             ui.small(if plugin.instrument {
                 "Instrument"
             } else {
@@ -2163,6 +2228,12 @@ fn draw_plugin_row(
                 ui.small("MIDI");
             }
         });
+        if let Some(error) = &plugin.scan_error {
+            ui.colored_label(
+                Color32::YELLOW,
+                format!("Rustel scan could not load this copy: {error}"),
+            );
+        }
         let vendor = if plugin.vendor.is_empty() {
             "Vendor unavailable"
         } else {
@@ -2175,6 +2246,33 @@ fn draw_plugin_row(
         };
         ui.small(format!("{vendor} · {category}"));
         ui.horizontal_wrapped(|ui| {
+            let preview_open = shared.has_vst_preview(&plugin.key);
+            if ui
+                .small_button(if preview_open {
+                    "Close preview"
+                } else {
+                    "Preview copy"
+                })
+                .on_hover_text(
+                    "A separate plugin instance. Changes here do not change Patch playback.",
+                )
+                .clicked()
+            {
+                if preview_open {
+                    shared.close_vst_preview(&plugin.key);
+                } else {
+                    shared.request_vst_preview(plugin);
+                }
+            }
+            if plugin.midi_source && ui.small_button("Open MIDI").clicked() {
+                if let Err(error) = shared.open_live_midi_editor(plugin) {
+                    file_ui.patch_message = error;
+                } else {
+                    file_ui.patch_message =
+                        "Starting the MIDI VST editor window; Rustel will report when it is ready."
+                            .into();
+                }
+            }
             let insert_label = if plugin.instrument {
                 "Insert instrument"
             } else {
@@ -2729,6 +2827,8 @@ mod vst_code_generation_tests {
             display_label: label.into(),
             midi_source,
             order,
+            scan_ready: false,
+            scan_error: None,
         };
         let mut plugins = vec![
             plugin("b", "Zebra", "Alpha", true, 20),
@@ -2758,6 +2858,8 @@ mod vst_code_generation_tests {
             display_label: "My Keys".into(),
             midi_source: true,
             order: 0,
+            scan_ready: false,
+            scan_error: None,
         };
         assert!(plugin_matches_search(&synth, "my keys"));
         assert!(plugin_matches_search(&synth, "audio co"));
@@ -2780,6 +2882,8 @@ mod vst_code_generation_tests {
             display_label: String::new(),
             midi_source: false,
             order: 0,
+            scan_ready: false,
+            scan_error: None,
         };
         let midi_effect = VstPluginEntry {
             key: "arp".into(),
@@ -2791,6 +2895,8 @@ mod vst_code_generation_tests {
             display_label: String::new(),
             midi_source: true,
             order: 1,
+            scan_ready: false,
+            scan_error: None,
         };
         let audio_effect = VstPluginEntry {
             key: "verb".into(),
@@ -2802,6 +2908,8 @@ mod vst_code_generation_tests {
             display_label: String::new(),
             midi_source: false,
             order: 2,
+            scan_ready: false,
+            scan_error: None,
         };
 
         assert!(plugin_picker_matches(
@@ -2866,6 +2974,8 @@ mod vst_code_generation_tests {
             display_label: String::new(),
             midi_source: false,
             order: 0,
+            scan_ready: false,
+            scan_error: None,
         };
         let label = plugin_picker_label(&plugin, PluginPickerFilter::Instrument);
         assert!(label.contains(long_name));

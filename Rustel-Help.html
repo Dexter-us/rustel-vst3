@@ -192,7 +192,7 @@
     <div class="badges" aria-label="Product details">
       <span class="badge">Windows x64</span>
       <span class="badge">VST3 instrument</span>
-      <span class="badge">Version 0.1.19</span>
+      <span class="badge">Version 0.1.20</span>
       <span class="badge">Manufacturer: Dexter U.S.</span>
       <span class="badge">Csound 6.18.1 bundled</span>
     </div>
@@ -268,6 +268,8 @@
         <h2>VST3 instruments and effects</h2>
         <p>Rustel automatically loads saved scan results and checks for changed bundles when the plugin starts. Click <strong>Scan VST3 plugins</strong> to run that check again manually. Rustel can host installed 64-bit VST3 plugins inside its score. The standard Windows folders are <code>%LOCALAPPDATA%\Programs\Common\VST3</code> and <code>%CommonProgramFiles%\VST3</code>. To include another location, click <strong>Browse for a plugin folder</strong>, choose a folder, then scan. You can also type multiple paths in <strong>Additional VST3 folders</strong>, separated by semicolons. Custom folders are shared by Rustel instances using the same data directory and saved in <code>RustelData/vst/folders.txt</code>.</p>
         <p>Click <strong>Open plugin list…</strong> to open a searchable, resizable directory popup. Use <strong>All plugins</strong> to browse scanned VST3s by instrument/effect type and category, or <strong>MIDI index</strong> to view plugins you have marked as MIDI sources. On a plugin row, choose <strong>Add to MIDI index</strong> or <strong>Remove from MIDI index</strong>. These manual tags are saved with your directory settings in <code>RustelData/vst/directory.tsv</code>. MIDI sources also stay in <strong>All plugins</strong> with their instrument/effect classification. A MIDI index tag does not test or change a plugin; add only plugins that output MIDI. Place the caret in the score and choose the row’s <strong>MIDI source</strong> menu to insert a MIDI-routing example to a Rustel synth, sample, wavetable, graph, Csound instrument, or scanned VST instrument.</p>
+        <p>Use <strong>Preview copy</strong> on a Patch instrument/effect or plugin-directory row to open its editor without wiring or evaluating the Patch. This is a separate instance: preview changes do not affect Patch playback. To edit the VST instance that is making sound, evaluate the Patch and use <strong>Open editor</strong>. A MIDI VST editor can also open before wiring; its MIDI only routes when the matching Patch and target are active.</p>
+        <p>If old copies appear or a plugin bundle is missing, use <strong>Repair plugin index</strong> in the plugin-list popup. It forces a full scan, hides unavailable bundle paths, and combines duplicate plugin IDs while preferring a copy Rustel loaded successfully. It does not delete plugin files or MIDI tags, and a full repair can take up to two hours.</p>
         <p>The bundled <code>RustelVstWorker.exe</code> examines each plugin in a separate helper process. The editor shows the plugin or bundle currently being checked. Each plugin class has a 30-second limit; if one hangs, its helper process is stopped and scanning continues with other bundles. The full scan can run for up to two hours. The helper should run without opening a console window and belongs beside <code>Rustel.vst3</code> in the portable package; it is not itself a plugin folder to scan.</p>
         <h3>Play a VST3 instrument</h3>
         <p><code>.vsti("Plugin Name")</code> sends score notes—including pitch, velocity, and note length—to the named instrument:</p>

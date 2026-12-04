@@ -11,10 +11,12 @@ use parking_lot::Mutex;
 use rustel_engine::{
     QUERY_WORKER_STACK_BYTES,
     audio::{
-        AudioBackend, Envelope, OnsetEvent, ScalarBackend, SynthSource, Waveform, zzfx::ZzfxParams,
+        AudioBackend, Envelope, InsertSlot, OnsetEvent, OrbitInsert, ScalarBackend, SynthSource,
+        Waveform, zzfx::ZzfxParams,
     },
 };
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     process::Child,
     sync::{
@@ -24,6 +26,14 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+static NEXT_PREVIEW_CHAIN: AtomicU64 = AtomicU64::new(u64::MAX);
+const PREVIEW_HOST_CALLER: u64 = u64::MAX;
+
+struct VstPreviewInstance {
+    _copy: Box<dyn OrbitInsert>,
+    chain: u64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MidiInputEvent {
@@ -66,6 +76,48 @@ pub struct VstPluginEntry {
     pub display_label: String,
     pub midi_source: bool,
     pub order: u64,
+    pub scan_ready: bool,
+    pub scan_error: Option<String>,
+}
+
+#[derive(Default)]
+struct VstRepairStats {
+    missing: usize,
+    duplicates: usize,
+}
+
+fn reconcile_vst_entries(entries: Vec<VstPluginEntry>) -> (Vec<VstPluginEntry>, VstRepairStats) {
+    let mut unique = Vec::<VstPluginEntry>::with_capacity(entries.len());
+    let mut by_key = HashMap::<String, usize>::with_capacity(entries.len());
+    let mut stats = VstRepairStats::default();
+
+    for entry in entries {
+        if !entry.bundle.exists() {
+            stats.missing += 1;
+            continue;
+        }
+        if let Some(index) = by_key.get(&entry.key).copied() {
+            stats.duplicates += 1;
+            let current = &unique[index];
+            let candidate_rank = (
+                entry.scan_ready,
+                entry.scan_error.is_none(),
+                entry.bundle.to_string_lossy().to_ascii_lowercase(),
+            );
+            let current_rank = (
+                current.scan_ready,
+                current.scan_error.is_none(),
+                current.bundle.to_string_lossy().to_ascii_lowercase(),
+            );
+            if candidate_rank > current_rank {
+                unique[index] = entry;
+            }
+        } else {
+            by_key.insert(entry.key.clone(), unique.len());
+            unique.push(entry);
+        }
+    }
+    (unique, stats)
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +153,13 @@ pub struct Shared {
     pub vst_parameter_state: Mutex<VstParameterState>,
     pub vst_editors: Mutex<Vec<rustel_vst_host::PluginEditor>>,
     vst_editor_result: Mutex<Option<std::sync::mpsc::Receiver<Result<(), String>>>>,
+    vst_preview_requests: Mutex<VecDeque<VstPluginEntry>>,
+    vst_preview_pending: Mutex<HashSet<String>>,
+    vst_preview_close_requests: Mutex<Vec<String>>,
+    vst_preview_editors: Mutex<HashMap<String, rustel_vst_host::PluginEditor>>,
+    vst_preview_instances: Mutex<HashMap<String, VstPreviewInstance>>,
+    vst_preview_editor_result: Mutex<Option<std::sync::mpsc::Receiver<Result<(), String>>>>,
+    pub vst_preview_message: Mutex<String>,
     pub live_midi: Option<LiveMidiBridge>,
     pub live_midi_error: Option<String>,
     live_midi_plugin: Mutex<Option<String>>,
@@ -118,6 +177,7 @@ pub struct Shared {
     pub requested: AtomicU64,
     pub sample_rate: AtomicU32,
     pub scan_vst_plugins: AtomicBool,
+    pub repair_vst_plugins: AtomicBool,
     shutdown: AtomicBool,
     ready: ArrayQueue<Box<PreparedPlan>>,
     retired: ArrayQueue<Box<PreparedPlan>>,
@@ -138,6 +198,13 @@ impl Shared {
             vst_parameter_state: Mutex::new(VstParameterState::default()),
             vst_editors: Mutex::new(Vec::new()),
             vst_editor_result: Mutex::new(None),
+            vst_preview_requests: Mutex::new(VecDeque::new()),
+            vst_preview_pending: Mutex::new(HashSet::new()),
+            vst_preview_close_requests: Mutex::new(Vec::new()),
+            vst_preview_editors: Mutex::new(HashMap::new()),
+            vst_preview_instances: Mutex::new(HashMap::new()),
+            vst_preview_editor_result: Mutex::new(None),
+            vst_preview_message: Mutex::new(String::new()),
             live_midi,
             live_midi_error,
             live_midi_plugin: Mutex::new(None),
@@ -157,10 +224,18 @@ impl Shared {
             // as the plugin worker starts; users should not need to rescan
             // manually every time the DAW loads Rustel.
             scan_vst_plugins: AtomicBool::new(true),
+            repair_vst_plugins: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             ready: ArrayQueue::new(1),
             retired: ArrayQueue::new(8),
         }
+    }
+
+    pub fn request_vst_repair(&self) {
+        self.repair_vst_plugins.store(true, Ordering::Release);
+        self.scan_vst_plugins.store(true, Ordering::Release);
+        *self.vst_plugins_message.lock() =
+            "Repairing the plugin list with a fresh VST3 scan. This may take a while…".into();
     }
 
     pub fn request_vst_parameters(&self, plugin: &str) {
@@ -174,6 +249,34 @@ impl Shared {
             ..VstParameterState::default()
         };
         *self.vst_parameter_request.lock() = Some(plugin.to_owned());
+    }
+
+    pub fn request_vst_preview(&self, plugin: &VstPluginEntry) {
+        let editor = self.vst_preview_editors.lock().get(&plugin.key).cloned();
+        if let Some(editor) = editor {
+            *self.vst_preview_editor_result.lock() = Some(editor.open());
+            *self.vst_preview_message.lock() =
+                format!("Opening a separate preview copy of {}…", plugin.name);
+            return;
+        }
+
+        let mut pending = self.vst_preview_pending.lock();
+        if pending.insert(plugin.key.clone()) {
+            self.vst_preview_requests.lock().push_back(plugin.clone());
+            *self.vst_preview_message.lock() =
+                format!("Preparing a separate preview copy of {}…", plugin.name);
+        }
+    }
+
+    pub fn has_vst_preview(&self, plugin_key: &str) -> bool {
+        self.vst_preview_pending.lock().contains(plugin_key)
+            || self.vst_preview_editors.lock().contains_key(plugin_key)
+    }
+
+    pub fn close_vst_preview(&self, plugin_key: &str) {
+        self.vst_preview_close_requests
+            .lock()
+            .push(plugin_key.to_owned());
     }
 
     pub fn open_live_midi_editor(&self, plugin: &VstPluginEntry) -> Result<(), String> {
@@ -316,15 +419,164 @@ impl Shared {
             }
         }
     }
+
+    pub fn poll_vst_preview_editor_result(&self) -> Option<Result<(), String>> {
+        let mut pending = self.vst_preview_editor_result.lock();
+        match pending.as_ref()?.try_recv() {
+            Ok(result) => {
+                *pending = None;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                *pending = None;
+                Some(Err(
+                    "The plugin host stopped before opening the preview editor.".into(),
+                ))
+            }
+        }
+    }
 }
 
 fn live_midi_source_matches(active: Option<&str>, hosted: Option<&str>) -> bool {
     matches!((active, hosted), (Some(active), Some(hosted)) if active == hosted)
 }
 
+fn service_vst_preview_requests(shared: &Shared) {
+    let close_requests = std::mem::take(&mut *shared.vst_preview_close_requests.lock());
+    for key in close_requests {
+        shared
+            .vst_preview_requests
+            .lock()
+            .retain(|plugin| plugin.key != key);
+        let mut closed = false;
+        if let Some(editor) = shared.vst_preview_editors.lock().remove(&key) {
+            let _ = editor.dispose().recv_timeout(Duration::from_secs(2));
+            closed = true;
+        }
+        if let Some(instance) = shared.vst_preview_instances.lock().remove(&key) {
+            keep_vst_preview_chains(shared, vec![instance.chain]);
+            drop(instance);
+            closed = true;
+        }
+        if shared.vst_preview_pending.lock().remove(&key) {
+            closed = true;
+        }
+        if closed {
+            *shared.vst_preview_message.lock() = "Preview copy closed.".into();
+        }
+    }
+
+    let Some(plugin) = shared.vst_preview_requests.lock().pop_front() else {
+        return;
+    };
+    if shared.shutdown.load(Ordering::Acquire) {
+        shared.vst_preview_pending.lock().remove(&plugin.key);
+        return;
+    }
+
+    *shared.vst_preview_message.lock() =
+        format!("Preparing a separate preview copy of {}…", plugin.name);
+    match build_vst_preview(shared, &plugin) {
+        Ok((instance, editor)) => {
+            *shared.vst_preview_editor_result.lock() = Some(editor.open());
+            shared
+                .vst_preview_editors
+                .lock()
+                .insert(plugin.key.clone(), editor);
+            shared
+                .vst_preview_instances
+                .lock()
+                .insert(plugin.key.clone(), instance);
+            keep_vst_preview_chains(shared, Vec::new());
+            *shared.vst_preview_message.lock() = format!(
+                "Opening a separate preview copy of {}. Changes here do not change Patch playback.",
+                plugin.name
+            );
+        }
+        Err(error) => {
+            *shared.vst_preview_message.lock() =
+                format!("Could not open a preview copy of {}: {error}", plugin.name);
+        }
+    }
+    shared.vst_preview_pending.lock().remove(&plugin.key);
+}
+
+fn build_vst_preview(
+    shared: &Shared,
+    plugin: &VstPluginEntry,
+) -> Result<(VstPreviewInstance, rustel_vst_host::PluginEditor), String> {
+    if !plugin.bundle.exists() {
+        return Err(format!(
+            "The selected bundle is missing: {}",
+            plugin.bundle.display()
+        ));
+    }
+
+    let host = rustel_runtime::vst::host();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let (key, _) = loop {
+        if shared.shutdown.load(Ordering::Acquire) {
+            return Err("Rustel is closing.".into());
+        }
+        match host.key(&plugin.name, None, plugin.instrument)? {
+            Some(resolved) => break resolved,
+            None if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            None => {
+                return Err("The plugin did not finish loading within two minutes.".into());
+            }
+        }
+    };
+
+    let sample_rate = shared.sample_rate.load(Ordering::Acquire);
+    let sample_rate = if (8_000..=192_000).contains(&sample_rate) {
+        sample_rate
+    } else {
+        48_000
+    };
+    let chain = NEXT_PREVIEW_CHAIN.fetch_sub(1, Ordering::Relaxed);
+    let slot = if plugin.instrument {
+        InsertSlot::instrument(chain)
+    } else {
+        InsertSlot::effect(chain, 0)
+    };
+    let instance = host
+        .insert_interactive(key, sample_rate, slot)
+        .ok_or_else(|| {
+            format!(
+                "Rustel could not create a preview instance of {}.",
+                plugin.name
+            )
+        })?;
+    let editor = host.editor_for(key, sample_rate, slot).ok_or_else(|| {
+        format!(
+            "Rustel created a preview instance of {} but could not find its editor.",
+            plugin.name
+        )
+    })?;
+    Ok((
+        VstPreviewInstance {
+            _copy: instance,
+            chain,
+        },
+        editor,
+    ))
+}
+
+fn keep_vst_preview_chains(shared: &Shared, ended: Vec<u64>) {
+    let named = shared
+        .vst_preview_instances
+        .lock()
+        .values()
+        .map(|instance| instance.chain)
+        .collect::<Vec<_>>();
+    rustel_runtime::vst::host().keep(PREVIEW_HOST_CALLER, Vec::new(), named, Vec::new(), ended);
+}
+
 #[cfg(test)]
 mod live_midi_route_tests {
-    use super::live_midi_source_matches;
+    use super::{Shared, VstPluginEntry, live_midi_source_matches, service_vst_preview_requests};
+    use std::path::PathBuf;
 
     #[test]
     fn live_midi_routes_only_when_the_active_and_open_source_match() {
@@ -339,10 +591,78 @@ mod live_midi_route_tests {
         assert!(!live_midi_source_matches(Some("Logo MIDI"), None));
         assert!(!live_midi_source_matches(None, Some("Logo MIDI")));
     }
+
+    #[test]
+    fn preview_requests_are_deduplicated_until_the_worker_handles_them() {
+        let shared = Shared::new();
+        let plugin = VstPluginEntry {
+            key: "preview-class-id".into(),
+            name: "Preview Synth".into(),
+            bundle: PathBuf::from("Preview.vst3"),
+            vendor: "Example".into(),
+            categories: "Instrument".into(),
+            instrument: true,
+            display_label: String::new(),
+            midi_source: false,
+            order: 0,
+            scan_ready: true,
+            scan_error: None,
+        };
+
+        shared.request_vst_preview(&plugin);
+        shared.request_vst_preview(&plugin);
+
+        assert_eq!(shared.vst_preview_requests.lock().len(), 1);
+        assert!(shared.has_vst_preview("preview-class-id"));
+    }
+
+    #[test]
+    fn closing_a_queued_preview_cancels_its_load_request() {
+        let shared = Shared::new();
+        let plugin = VstPluginEntry {
+            key: "preview-class-id".into(),
+            name: "Preview Synth".into(),
+            bundle: PathBuf::from("Preview.vst3"),
+            vendor: "Example".into(),
+            categories: "Instrument".into(),
+            instrument: true,
+            display_label: String::new(),
+            midi_source: false,
+            order: 0,
+            scan_ready: true,
+            scan_error: None,
+        };
+
+        shared.request_vst_preview(&plugin);
+        shared.close_vst_preview(&plugin.key);
+        service_vst_preview_requests(&shared);
+
+        assert!(shared.vst_preview_requests.lock().is_empty());
+        assert!(!shared.has_vst_preview(&plugin.key));
+    }
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        let preview_chains = self
+            .vst_preview_instances
+            .get_mut()
+            .values()
+            .map(|instance| instance.chain)
+            .collect::<Vec<_>>();
+        if !preview_chains.is_empty() {
+            rustel_runtime::vst::host().keep(
+                PREVIEW_HOST_CALLER,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                preview_chains,
+            );
+        }
+        for (_, editor) in self.vst_preview_editors.get_mut().drain() {
+            let _ = editor.dispose().recv_timeout(Duration::from_secs(2));
+        }
+        self.vst_preview_instances.get_mut().clear();
         for editor in self.vst_editors.get_mut().drain(..) {
             let _ = editor.dispose().recv_timeout(Duration::from_secs(2));
         }
@@ -1481,6 +1801,50 @@ mod startup_scan_tests {
     }
 }
 
+#[cfg(test)]
+mod vst_entry_repair_tests {
+    use super::{VstPluginEntry, reconcile_vst_entries};
+    use std::{fs, path::PathBuf};
+
+    #[test]
+    fn repair_drops_missing_paths_and_prefers_the_loaded_duplicate() {
+        let root =
+            std::env::temp_dir().join(format!("rustel-vst-index-repair-{}", std::process::id()));
+        let broken = root.join("old-copy.vst3");
+        let working = root.join("current-copy.vst3");
+        let missing = root.join("deleted-copy.vst3");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&broken).expect("create old bundle");
+        fs::create_dir_all(&working).expect("create current bundle");
+
+        let entry = |bundle: PathBuf, scan_ready, scan_error| VstPluginEntry {
+            key: "same-class-id".into(),
+            name: "Logo MIDI".into(),
+            bundle,
+            vendor: "Dexter U.S.".into(),
+            categories: "Fx|MIDI".into(),
+            instrument: false,
+            display_label: String::new(),
+            midi_source: true,
+            order: 0,
+            scan_ready,
+            scan_error,
+        };
+        let (repaired, stats) = reconcile_vst_entries(vec![
+            entry(broken, false, Some("stale copy".into())),
+            entry(working.clone(), true, None),
+            entry(missing, false, Some("bundle missing".into())),
+        ]);
+
+        assert_eq!(stats.duplicates, 1);
+        assert_eq!(stats.missing, 1);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(repaired[0].bundle, working);
+        assert!(repaired[0].midi_source);
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
 fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
     let mut last_request = u64::MAX;
     let mut last_key = (0, 0, 0, 0_u64, false, String::new(), String::new());
@@ -1489,23 +1853,51 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
     while !shared.shutdown.load(Ordering::Acquire) {
         while shared.retired.pop().is_some() {}
         if shared.scan_vst_plugins.swap(false, Ordering::AcqRel) {
-            *shared.status.lock() = "Scanning standard VST3 folders and any added folders…".into();
+            let repair = shared.repair_vst_plugins.swap(false, Ordering::AcqRel);
+            let missing_before = if repair {
+                shared
+                    .vst_plugins
+                    .lock()
+                    .iter()
+                    .filter(|plugin| !plugin.bundle.exists())
+                    .count()
+            } else {
+                0
+            };
+            *shared.status.lock() = if repair {
+                "Repairing the plugin list with a fresh VST3 scan…".into()
+            } else {
+                "Scanning standard VST3 folders and any added folders…".into()
+            };
             let folders = params.vst3_folders.lock().clone();
-            match crate::portable_vst::configure(&folders, &shared.shutdown) {
+            let scan = if repair {
+                crate::portable_vst::repair_scan(&folders, &shared.shutdown)
+            } else {
+                crate::portable_vst::configure(&folders, &shared.shutdown)
+            };
+            match scan {
                 Ok(()) => {
                     let (catalog, catalog_warning) = match VstCatalog::load() {
                         Ok(catalog) => (catalog, None),
                         Err(error) => (VstCatalog::default(), Some(error)),
                     };
-                    let plugins = rustel_runtime::vst::host()
+                    let entries = rustel_runtime::vst::host()
                         .plugins()
                         .into_iter()
                         .enumerate()
                         .map(|(index, plugin)| {
+                            let (scan_ready, scan_error) = match &plugin.status {
+                                rustel_vst_host::Status::Ready => (true, None),
+                                rustel_vst_host::Status::Failed(error) => {
+                                    (false, Some(error.clone()))
+                                }
+                                rustel_vst_host::Status::Found
+                                | rustel_vst_host::Status::Loading => (false, None),
+                            };
                             let key = if plugin.class_id.is_empty() {
                                 format!("{}\t{}\t{}", plugin.vendor, plugin.name, plugin.categories)
                             } else {
-                                plugin.class_id
+                                plugin.class_id.clone()
                             };
                             let preference = catalog.preference(&key, index as u64 * 1024);
                             VstPluginEntry {
@@ -1518,28 +1910,54 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                                 display_label: preference.label,
                                 midi_source: preference.midi_source,
                                 order: preference.order,
+                                scan_ready,
+                                scan_error,
                             }
                         })
                         .collect::<Vec<_>>();
+                    let (plugins, repair_stats) = reconcile_vst_entries(entries);
                     *shared.vst_sort.lock() = catalog.sort;
-                    *shared.vst_plugins_message.lock() = catalog_warning.unwrap_or_else(|| {
-                        if plugins.is_empty() {
-                            "No VST3 plugins found in the standard or selected folders.".into()
+                    let mut messages = Vec::new();
+                    if repair {
+                        let hidden_missing = missing_before + repair_stats.missing;
+                        messages.push(if repair_stats.duplicates == 0 && hidden_missing == 0 {
+                            "Repair complete: refreshed the full VST3 scan. No duplicate IDs needed merging; MIDI tags and plugin files were preserved.".into()
                         } else {
-                            String::new()
-                        }
-                    });
+                            format!(
+                                "Repair complete: hid {hidden_missing} missing bundle path(s), merged {} duplicate plugin ID(s), and preserved MIDI tags and files.",
+                                repair_stats.duplicates
+                            )
+                        });
+                    } else if repair_stats.duplicates > 0 || repair_stats.missing > 0 {
+                        messages.push(format!(
+                            "Plugin list cleanup: hid {} missing bundle path(s) and merged {} duplicate plugin ID(s).",
+                            repair_stats.missing, repair_stats.duplicates
+                        ));
+                    }
+                    if let Some(warning) = catalog_warning {
+                        messages.push(warning);
+                    }
+                    if plugins.is_empty() {
+                        messages.push(
+                            "No VST3 plugins found in the standard or selected folders.".into(),
+                        );
+                    }
+                    *shared.vst_plugins_message.lock() = messages.join(" ");
                     *shared.vst_plugins.lock() = plugins;
-                    *shared.status.lock() = "VST3 plugin scan finished.".into();
+                    *shared.status.lock() = if repair {
+                        "VST3 plugin index repair finished.".into()
+                    } else {
+                        "VST3 plugin scan finished.".into()
+                    };
                 }
                 Err(error) => {
-                    shared.vst_plugins.lock().clear();
                     *shared.vst_plugins_message.lock() = error.clone();
                     *shared.status.lock() = error;
                 }
             }
         }
         refresh_vst_parameter_lookup(&shared, &mut parameter_lookup);
+        service_vst_preview_requests(&shared);
         let request = shared.requested.load(Ordering::Acquire);
         let sample_rate = shared.sample_rate.load(Ordering::Acquire);
         let bpm = f64::from_bits(shared.bpm.load(Ordering::Relaxed));
