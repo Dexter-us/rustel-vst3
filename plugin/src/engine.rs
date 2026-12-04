@@ -77,6 +77,7 @@ pub struct VstPluginEntry {
     pub midi_source: bool,
     pub order: u64,
     pub scan_ready: bool,
+    pub scan_succeeded: bool,
     pub scan_error: Option<String>,
 }
 
@@ -606,6 +607,7 @@ mod live_midi_route_tests {
             midi_source: false,
             order: 0,
             scan_ready: true,
+            scan_succeeded: true,
             scan_error: None,
         };
 
@@ -630,6 +632,7 @@ mod live_midi_route_tests {
             midi_source: false,
             order: 0,
             scan_ready: true,
+            scan_succeeded: true,
             scan_error: None,
         };
 
@@ -1817,7 +1820,7 @@ mod vst_entry_repair_tests {
         fs::create_dir_all(&broken).expect("create old bundle");
         fs::create_dir_all(&working).expect("create current bundle");
 
-        let entry = |bundle: PathBuf, scan_ready, scan_error| VstPluginEntry {
+        let entry = |bundle: PathBuf, scan_ready: bool, scan_error: Option<String>| VstPluginEntry {
             key: "same-class-id".into(),
             name: "Logo MIDI".into(),
             bundle,
@@ -1828,6 +1831,7 @@ mod vst_entry_repair_tests {
             midi_source: true,
             order: 0,
             scan_ready,
+            scan_succeeded: scan_error.is_none(),
             scan_error,
         };
         let (repaired, stats) = reconcile_vst_entries(vec![
@@ -1894,6 +1898,12 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                                 rustel_vst_host::Status::Found
                                 | rustel_vst_host::Status::Loading => (false, None),
                             };
+                            let scan_succeeded = match &plugin.status {
+                                rustel_vst_host::Status::Ready => true,
+                                rustel_vst_host::Status::Failed(_) => false,
+                                rustel_vst_host::Status::Found
+                                | rustel_vst_host::Status::Loading => !plugin.class_id.is_empty(),
+                            };
                             let key = if plugin.class_id.is_empty() {
                                 format!("{}\t{}\t{}", plugin.vendor, plugin.name, plugin.categories)
                             } else {
@@ -1911,6 +1921,7 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                                 midi_source: preference.midi_source,
                                 order: preference.order,
                                 scan_ready,
+                                scan_succeeded,
                                 scan_error,
                             }
                         })

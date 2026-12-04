@@ -2786,7 +2786,7 @@ dependencies = [
 
 [[package]]
 name = "rustel-vst3"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "copypasta",
  "crossbeam-queue",

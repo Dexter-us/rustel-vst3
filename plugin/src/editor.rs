@@ -685,7 +685,7 @@ impl PluginPickerFilter {
             // The scan classification is a useful hint, but score `.vst()` can
             // host any scanned plugin that accepts audio input.
             Self::Effect => true,
-            Self::MidiSource => plugin.midi_source,
+            Self::MidiSource => is_active_midi_source(plugin),
         }
     }
 
@@ -702,10 +702,14 @@ impl PluginPickerFilter {
             Self::Instrument => "No scanned VST3 instruments are available.",
             Self::Effect => "No scanned VST3 plugins are available.",
             Self::MidiSource => {
-                "No plugins are in the MIDI index. Open Plugin list, choose All plugins, then click Add to MIDI index on a plugin that outputs MIDI."
+                "No installed, successfully scanned MIDI plugins are active. Saved tags are kept while a plugin is unavailable; use All plugins to add a scanned source."
             }
         }
     }
+}
+
+fn is_active_midi_source(plugin: &VstPluginEntry) -> bool {
+    plugin.midi_source && plugin.scan_succeeded && plugin.scan_error.is_none()
 }
 
 fn next_open_patch_position(graph: &PatchGraph) -> [f32; 2] {
@@ -755,16 +759,22 @@ fn draw_patch_editor(
     let plugins = shared.vst_plugins.lock().clone();
     let instrument_count = plugins.iter().filter(|plugin| plugin.instrument).count();
     let effect_count = plugins.iter().filter(|plugin| !plugin.instrument).count();
-    let midi_source_count = plugins.iter().filter(|plugin| plugin.midi_source).count();
+    let midi_source_count = plugins
+                .iter()
+                .filter(|plugin| is_active_midi_source(plugin))
+                .count();
     ui.horizontal_wrapped(|ui| {
         if ui.button("＋ Notes").clicked() {
             new_node = Some(PatchNodeKind::NotePattern {
                 expression: "note(\"c3 e3 g3\")".into(),
             });
         }
-        if ui.button("＋ MIDI VST").clicked() {
+        if ui
+            .add_enabled(midi_source_count > 0, egui::Button::new("＋ MIDI VST"))
+            .clicked()
+        {
             new_node = Some(PatchNodeKind::MidiVst {
-                plugin: first_plugin_name(shared, |plugin| plugin.midi_source).unwrap_or_default(),
+                plugin: first_plugin_name(shared, is_active_midi_source).unwrap_or_default(),
                 is_effect: true,
             });
         }
@@ -852,7 +862,7 @@ fn draw_patch_editor(
 
     ui.horizontal_wrapped(|ui| {
         ui.small(format!(
-            "Scanned VST3s: {} · Instruments: {instrument_count} · Effects: {effect_count} · MIDI-tagged: {midi_source_count}",
+            "Scanned VST3s: {} · Instruments: {instrument_count} · Effects: {effect_count} · Active MIDI sources: {midi_source_count}",
             plugins.len()
         ));
         if ui.button("Plugin list…").clicked() {
@@ -872,7 +882,7 @@ fn draw_patch_editor(
     }
     if midi_source_count == 0 {
         ui.small(
-            "Add MIDI-outputting plugins from Plugin list → All plugins → Add to MIDI index. This tag does not test the plugin.",
+            "The MIDI index lists only present, successfully scanned sources. In Plugin list → All plugins, scan a plugin before adding its MIDI tag.",
         );
     }
 
@@ -1017,9 +1027,15 @@ fn draw_patch_editor(
             new_node_position = file_ui.patch_add_position.take();
             ui.close_menu();
         }
-        if ui.button("MIDI VST3 source").clicked() {
+        if ui
+            .add_enabled(
+                midi_source_count > 0,
+                egui::Button::new("MIDI VST3 source"),
+            )
+            .clicked()
+        {
             new_node = Some(PatchNodeKind::MidiVst {
-                plugin: first_plugin_name(shared, |plugin| plugin.midi_source).unwrap_or_default(),
+                plugin: first_plugin_name(shared, is_active_midi_source).unwrap_or_default(),
                 is_effect: true,
             });
             new_node_position = file_ui.patch_add_position.take();
@@ -1375,7 +1391,7 @@ fn draw_patch_node_fields(
                     .vst_plugins
                     .lock()
                     .iter()
-                    .find(|entry| entry.name == *plugin && entry.midi_source)
+                    .find(|entry| entry.name == *plugin && is_active_midi_source(entry))
                     .cloned();
                 match entry {
                     Some(entry) => match shared.open_live_midi_editor(&entry) {
@@ -1387,7 +1403,7 @@ fn draw_patch_node_fields(
                     },
                     None => {
                         *patch_message =
-                            "Mark this scanned plugin as a MIDI source, then rescan.".into();
+                            "This MIDI plugin is unavailable or has not scanned successfully.".into();
                     }
                 }
             }
@@ -1990,7 +2006,10 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
             let plugin_message = shared.vst_plugins_message.lock().clone();
             let saved_sort = *shared.vst_sort.lock();
             let mut sort = saved_sort;
-            let midi_source_count = plugins.iter().filter(|plugin| plugin.midi_source).count();
+            let midi_source_count = plugins
+                .iter()
+                .filter(|plugin| is_active_midi_source(plugin))
+                .count();
 
             ui.horizontal(|ui| {
                 ui.strong(format!("{} scanned", plugins.len()));
@@ -2002,7 +2021,7 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                 ui.selectable_value(
                     &mut file_ui.plugin_directory_midi_only,
                     true,
-                    format!("MIDI index ({midi_source_count})"),
+                    format!("MIDI index ({midi_source_count} active)"),
                 );
             });
             if ui
@@ -2064,15 +2083,22 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                 .enumerate()
                 .filter_map(|(index, plugin)| {
                     let in_selected_view =
-                        !file_ui.plugin_directory_midi_only || plugin.midi_source;
+                        !file_ui.plugin_directory_midi_only || is_active_midi_source(plugin);
                     (in_selected_view && plugin_matches_search(plugin, &query)).then_some(index)
                 })
                 .collect::<Vec<_>>();
-            ui.small(format!(
-                "Showing {} of {}. MIDI sources also stay in All plugins with their instrument/effect type.",
-                visible_indices.len(),
-                plugins.len()
-            ));
+            if file_ui.plugin_directory_midi_only {
+                ui.small(format!(
+                    "Showing {} active MIDI sources. Only present, successfully scanned plugins appear here; unavailable plugins keep their saved tags.",
+                    visible_indices.len()
+                ));
+            } else {
+                ui.small(format!(
+                    "Showing {} of {}. MIDI sources also stay in All plugins with their instrument/effect type.",
+                    visible_indices.len(),
+                    plugins.len()
+                ));
+            }
             let targets = plugins
                 .iter()
                 .filter(|plugin| plugin.instrument)
@@ -2090,8 +2116,8 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                         && file_ui.plugin_directory_midi_only
                         && midi_source_count == 0
                     {
-                        ui.label("The MIDI index is empty.");
-                        ui.small("Choose All plugins and use Add to MIDI index on plugins that output MIDI.");
+                        ui.label("No active plugins in the MIDI index.");
+                        ui.small("Only present, successfully scanned sources appear here. Saved MIDI tags remain if a plugin is unavailable.");
                     } else if visible_indices.is_empty() {
                         ui.label("No plugins match that search.");
                     } else if matches!(
@@ -2267,7 +2293,11 @@ fn draw_plugin_row(
                     shared.request_vst_preview(plugin);
                 }
             }
-            if plugin.midi_source && ui.small_button("Open MIDI").clicked() {
+            if plugin.midi_source
+                && plugin.scan_succeeded
+                && plugin.scan_error.is_none()
+                && ui.small_button("Open MIDI").clicked()
+            {
                 if let Err(error) = shared.open_live_midi_editor(plugin) {
                     file_ui.patch_message = error;
                 } else {
@@ -2290,9 +2320,19 @@ fn draw_plugin_row(
             } else {
                 "Add to MIDI index"
             };
-            if ui.small_button(midi_index_label).clicked() {
+            let can_add_to_midi_index = plugin.scan_succeeded || plugin.midi_source;
+            if ui
+                .add_enabled(
+                    can_add_to_midi_index,
+                    egui::Button::new(midi_index_label),
+                )
+                .clicked()
+            {
                 plugin.midi_source = !plugin.midi_source;
                 *directory_changed = true;
+            }
+            if !can_add_to_midi_index {
+                ui.small("Scan this plugin successfully before adding it to the MIDI index.");
             }
             ui.menu_button("MIDI source", |ui| {
                 ui.small("For a plugin that outputs MIDI; the tag is optional.");
@@ -2831,6 +2871,7 @@ mod vst_code_generation_tests {
             midi_source,
             order,
             scan_ready: false,
+            scan_succeeded: false,
             scan_error: None,
         };
         let mut plugins = vec![
@@ -2862,6 +2903,7 @@ mod vst_code_generation_tests {
             midi_source: true,
             order: 0,
             scan_ready: false,
+            scan_succeeded: false,
             scan_error: None,
         };
         assert!(plugin_matches_search(&synth, "my keys"));
@@ -2886,6 +2928,7 @@ mod vst_code_generation_tests {
             midi_source: false,
             order: 0,
             scan_ready: false,
+            scan_succeeded: false,
             scan_error: None,
         };
         let midi_effect = VstPluginEntry {
@@ -2899,6 +2942,7 @@ mod vst_code_generation_tests {
             midi_source: true,
             order: 1,
             scan_ready: false,
+            scan_succeeded: true,
             scan_error: None,
         };
         let audio_effect = VstPluginEntry {
@@ -2912,6 +2956,7 @@ mod vst_code_generation_tests {
             midi_source: false,
             order: 2,
             scan_ready: false,
+            scan_succeeded: false,
             scan_error: None,
         };
 
@@ -2925,6 +2970,18 @@ mod vst_code_generation_tests {
         ));
         assert!(plugin_picker_matches(
             &midi_effect,
+            PluginPickerFilter::MidiSource
+        ));
+        let mut unscanned_midi = midi_effect.clone();
+        unscanned_midi.scan_succeeded = false;
+        assert!(!plugin_picker_matches(
+            &unscanned_midi,
+            PluginPickerFilter::MidiSource
+        ));
+        let mut failed_midi = midi_effect.clone();
+        failed_midi.scan_error = Some("scan failed".into());
+        assert!(!plugin_picker_matches(
+            &failed_midi,
             PluginPickerFilter::MidiSource
         ));
         assert!(!plugin_picker_matches(
@@ -2978,6 +3035,7 @@ mod vst_code_generation_tests {
             midi_source: false,
             order: 0,
             scan_ready: false,
+            scan_succeeded: false,
             scan_error: None,
         };
         let label = plugin_picker_label(&plugin, PluginPickerFilter::Instrument);
