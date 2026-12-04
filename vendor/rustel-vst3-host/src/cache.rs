@@ -166,6 +166,13 @@ impl Cache {
         (tested.stamp == stamp && tested.fault.is_none()).then_some(tested.plugins.as_slice())
     }
 
+    /// Drops one bundle's cached answer so the next folder scan tests it.
+    pub(crate) fn forget(&mut self, bundle: &Path) {
+        if let Some(path) = bundle.to_str() {
+            self.bundles.remove(path);
+        }
+    }
+
     /// The reason a bundle did not load at its test, if the bundle has the
     /// stamp of that test.
     pub(crate) fn fault(&self, bundle: &Path, stamp: Stamp) -> Option<&str> {

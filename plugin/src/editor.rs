@@ -303,7 +303,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         "The bundled RustelVstWorker checks each plugin separately. It should not open a console window.",
                     );
                     if ui.button("Scan VST3 plugins").clicked() {
-                        shared.scan_vst_plugins.store(true, Ordering::Release);
+                        shared.request_vst_repair();
                     }
                     if let Some(progress) = rustel_runtime::vst::scan_progress() {
                         let current_bundle = progress.read.saturating_add(1).min(progress.bundles);
@@ -315,7 +315,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                             ),
                         );
                     }
-                    ui.small("Each plugin class has a 30-second limit; the full scan can run up to two hours. Results persist in RustelData/vst/scan.json; delete that file to retry an unchanged bundle.");
+                    ui.small("Successful scans are reused. New, unscanned, or failed bundles are checked again; each plugin class has a 30-second limit, with a two-hour safety limit.");
                     let plugin_count = shared.vst_plugins.lock().len();
                     ui.horizontal(|ui| {
                         ui.label(format!("Scanned plugins: {plugin_count}"));
@@ -858,9 +858,12 @@ fn draw_patch_editor(
         if ui.button("Plugin list…").clicked() {
             file_ui.plugin_directory_open = true;
         }
-        if ui.button("Rescan VST3").clicked() {
-            shared.scan_vst_plugins.store(true, Ordering::Release);
-            *shared.vst_plugins_message.lock() = "VST3 rescan requested…".into();
+        if ui
+            .button("Rescan VST3")
+            .on_hover_text("Refresh folders, hide missing bundles, and retry only new or failed scans.")
+            .clicked()
+        {
+            shared.request_vst_repair();
         }
     });
     let scan_message = shared.vst_plugins_message.lock().clone();
@@ -2005,13 +2008,13 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
             if ui
                 .button("Repair plugin index")
                 .on_hover_text(
-                    "Force a fresh scan, hide missing bundles, and keep one best-loaded copy per plugin ID. Does not delete files or MIDI tags.",
+                    "Refresh folders, hide missing bundles, and retry only new or failed scans. Keeps successful results, plugin files, and MIDI tags.",
                 )
                 .clicked()
             {
                 shared.request_vst_repair();
             }
-            ui.small("A full repair scan can take up to two hours. Plugin files and MIDI tags are preserved.");
+            ui.small("Successful cached scans are kept. Only new, unscanned, or failed bundles are retried; plugin files and MIDI tags are preserved.");
             if let Some(progress) = rustel_runtime::vst::scan_progress() {
                 let current_bundle = progress.read.saturating_add(1).min(progress.bundles);
                 ui.colored_label(

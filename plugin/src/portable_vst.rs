@@ -99,7 +99,7 @@ pub fn repair_scan(extra_folders: &str, cancelled: &AtomicBool) -> Result<(), St
 fn configure_scan(
     extra_folders: &str,
     cancelled: &AtomicBool,
-    force_rescan: bool,
+    retry_unscanned: bool,
 ) -> Result<(), String> {
     let _guard = CONFIGURE_LOCK
         .lock()
@@ -115,13 +115,13 @@ fn configure_scan(
     rustel_runtime::vst::set_worker(worker, Vec::new());
     let folders = read_user_folders()?.unwrap_or_else(|| split_folders(extra_folders));
     rustel_runtime::vst::set_user_folders(folders);
-    if force_rescan {
-        rustel_runtime::vst::rescan();
+    let host = rustel_runtime::vst::host();
+    if retry_unscanned {
+        host.retry_unscanned(&rustel_runtime::vst::folders());
     } else {
         rustel_runtime::vst::scan_in_background();
     }
 
-    let host = rustel_runtime::vst::host();
     host.wait_idle();
     let deadline = Instant::now() + Duration::from_secs(2 * 60 * 60);
     while rustel_runtime::vst::scan_progress().is_some() {

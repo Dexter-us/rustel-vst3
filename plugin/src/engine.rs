@@ -235,7 +235,7 @@ impl Shared {
         self.repair_vst_plugins.store(true, Ordering::Release);
         self.scan_vst_plugins.store(true, Ordering::Release);
         *self.vst_plugins_message.lock() =
-            "Repairing the plugin list with a fresh VST3 scan. This may take a while…".into();
+            "Refreshing plugin folders; successful scans will be reused…".into();
     }
 
     pub fn request_vst_parameters(&self, plugin: &str) {
@@ -1865,7 +1865,7 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                 0
             };
             *shared.status.lock() = if repair {
-                "Repairing the plugin list with a fresh VST3 scan…".into()
+                "Refreshing plugin folders and retrying only new or failed bundles…".into()
             } else {
                 "Scanning standard VST3 folders and any added folders…".into()
             };
@@ -1921,10 +1921,10 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                     if repair {
                         let hidden_missing = missing_before + repair_stats.missing;
                         messages.push(if repair_stats.duplicates == 0 && hidden_missing == 0 {
-                            "Repair complete: refreshed the full VST3 scan. No duplicate IDs needed merging; MIDI tags and plugin files were preserved.".into()
+                            "Repair complete: refreshed plugin folders and retried only new or failed bundles. Successful scan results and MIDI tags were preserved.".into()
                         } else {
                             format!(
-                                "Repair complete: hid {hidden_missing} missing bundle path(s), merged {} duplicate plugin ID(s), and preserved MIDI tags and files.",
+                                "Repair complete: hid {hidden_missing} missing bundle path(s), merged {} duplicate plugin ID(s), retried only new or failed bundles, and preserved successful scan results, MIDI tags, and files.",
                                 repair_stats.duplicates
                             )
                         });

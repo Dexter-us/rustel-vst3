@@ -2207,6 +2207,47 @@ impl Host {
         });
     }
 
+    /// Refreshes the folder list while keeping successful scan results.
+    /// New or changed bundles are scanned normally; cached failures and
+    /// bundles with a failed entry are retried.
+    pub fn retry_unscanned(&self, folders: &[PathBuf]) {
+        let folders = folders.to_vec();
+        let host = self.clone();
+        let mut state = self.state();
+        state.scans += 1;
+        self.enqueue(move || {
+            let bundles = scan::find_bundles(&folders);
+            let stamps: Vec<_> = bundles.iter().map(|bundle| cache::stamp(bundle)).collect();
+            let file = {
+                let state = host.state();
+                state
+                    .preset_root
+                    .as_ref()
+                    .filter(|_| !state.cache_read)
+                    .map(|root| root.join(cache::FILE_NAME))
+            };
+            let read = file.map(|file| Cache::read(&file));
+            let mut state = host.state();
+            if let Some(read) = read {
+                state.cache = read;
+                state.cache_read = true;
+            }
+
+            for (bundle, stamp) in bundles.iter().zip(stamps) {
+                let cached_failure = state.cache.fault(bundle, stamp).is_some();
+                let failed_entry = state.entries.iter().any(|entry| {
+                    entry.bundle == *bundle && matches!(entry.stage, Stage::Failed(_))
+                });
+                if cached_failure || failed_entry {
+                    state.cache.forget(bundle);
+                    state.scanned.remove(bundle);
+                }
+            }
+            drop(state);
+            host.finish_scan(&folders);
+        });
+    }
+
     fn finish_scan(&self, folders: &[PathBuf]) {
         let bundles = scan::find_bundles(folders);
         // The cache file and the stamps are reads of the disk, so they run

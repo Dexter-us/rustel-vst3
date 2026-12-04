@@ -2075,7 +2075,14 @@ fn plugin_worker() {
             .expect("mark file");
         writeln!(file, "{bundle}").expect("mark line");
     }
-    if let Some(fault) = args.iter().find_map(|arg| arg.strip_prefix("fault=")) {
+    let fault_bundle = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("fault-bundle="));
+    let fault = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("fault="))
+        .filter(|_| fault_bundle.is_none_or(|target| bundle.contains(target)));
+    if let Some(fault) = fault {
         // SAFETY: this process is the scan process, and no other thread of
         // it reads a variable now.
         unsafe {
@@ -2091,13 +2098,23 @@ fn plugin_worker() {
     std::process::exit(rustel_vst3::serve(std::path::Path::new(bundle)));
 }
 
-fn worker_program(fault: Option<&str>) -> WorkerProgram {
+fn worker_program_for_bundle(
+    fault: Option<&str>,
+    fault_bundle: Option<&str>,
+    mark: Option<&std::path::Path>,
+) -> WorkerProgram {
     let mut args = vec!["plugin_worker".into(), "--exact".into()];
     args.extend(fault.map(|fault| format!("fault={fault}").into()));
+    args.extend(fault_bundle.map(|bundle| format!("fault-bundle={bundle}").into()));
+    args.extend(mark.map(|mark| format!("mark={}", mark.display()).into()));
     WorkerProgram {
         program: std::env::current_exe().expect("test program path"),
         args,
     }
+}
+
+fn worker_program(fault: Option<&str>) -> WorkerProgram {
+    worker_program_for_bundle(fault, None, None)
 }
 
 #[test]
@@ -2673,6 +2690,64 @@ fn a_scan_fault_stays_in_the_cache_until_a_rescan() {
     let names: Vec<String> = host.plugins().into_iter().map(|row| row.name).collect();
     assert_eq!(names, [NAME, TONE_NAME]);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn targeted_rescan_retries_failed_bundles_and_keeps_successful_cache() {
+    let root = std::env::temp_dir().join(format!(
+        "rustel-vst3-targeted-rescan-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_root = root.join("plugins");
+    let healthy_folder = plugin_root.join("healthy-copy");
+    let failed_folder = plugin_root.join("failed-copy");
+    std::fs::create_dir_all(&plugin_root).expect("plugin folder");
+    rustel_vst3_fixture::install(&healthy_folder);
+    rustel_vst3_fixture::install(&failed_folder);
+
+    let folders = [plugin_root];
+    let mark = root.join("scan-runs");
+    let host = Host::new();
+    host.set_preset_folder(root.join("presets"));
+    host.set_worker(Some(worker_program_for_bundle(
+        Some("load"),
+        Some("failed-copy"),
+        Some(&mark),
+    )));
+    host.scan(&folders);
+    host.scan_plugins();
+    host.wait_idle();
+    until(|| host.scan_progress().is_none().then_some(()));
+
+    let runs_for = |fragment: &str| {
+        std::fs::read_to_string(&mark)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(fragment))
+            .count()
+    };
+    assert_eq!(runs_for("healthy-copy"), 1);
+    assert_eq!(runs_for("failed-copy"), 1);
+    assert!(
+        host.plugins()
+            .iter()
+            .any(|plugin| matches!(plugin.status, Status::Failed(_)))
+    );
+
+    host.set_worker(Some(worker_program_for_bundle(None, None, Some(&mark))));
+    host.retry_unscanned(&folders);
+    host.wait_idle();
+    until(|| host.scan_progress().is_none().then_some(()));
+
+    assert_eq!(runs_for("healthy-copy"), 1);
+    assert_eq!(runs_for("failed-copy"), 2);
+    assert!(
+        host.plugins()
+            .iter()
+            .all(|plugin| !matches!(plugin.status, Status::Failed(_)))
+    );
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// A bundle with no plugin a score names and no running copy unloads. A
