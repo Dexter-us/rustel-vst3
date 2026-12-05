@@ -14,9 +14,7 @@ pub(crate) fn launch(
             helper.display()
         ));
     }
-    if !bundle.is_dir() || plugin_name.trim().is_empty() {
-        return Err("Choose a scanned MIDI VST3 plugin before opening its editor.".into());
-    }
+    validate_plugin_selection(bundle, plugin_name)?;
 
     let config_path = std::env::temp_dir().join(format!(
         "rustel-midi-host-{}-{stream_port}.json",
@@ -52,6 +50,65 @@ pub(crate) fn launch(
             let _ = std::fs::remove_file(&status_path);
             Err(format!("Could not open the MIDI VST editor: {error}"))
         }
+    }
+}
+
+fn validate_plugin_selection(bundle: &Path, plugin_name: &str) -> Result<(), String> {
+    if !bundle.exists() {
+        return Err(format!(
+            "The selected MIDI VST3 bundle does not exist: {}",
+            bundle.display()
+        ));
+    }
+    if plugin_name.trim().is_empty() {
+        return Err("Choose a scanned MIDI VST3 plugin before opening its editor.".into());
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_plugin_selection;
+    use std::{fs, path::PathBuf};
+
+    #[test]
+    fn accepts_a_scanned_vst3_module_file() {
+        let module =
+            std::env::temp_dir().join(format!("rustel-midi-module-{}.vst3", std::process::id()));
+        fs::write(&module, b"test module").expect("create module file");
+
+        assert!(validate_plugin_selection(&module, "Logo MIDI").is_ok());
+
+        fs::remove_file(module).expect("remove module file");
+    }
+
+    #[test]
+    fn accepts_a_scanned_vst3_bundle_directory() {
+        let bundle =
+            std::env::temp_dir().join(format!("rustel-midi-bundle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bundle);
+        fs::create_dir_all(&bundle).expect("create bundle directory");
+
+        assert!(validate_plugin_selection(&bundle, "Logo MIDI").is_ok());
+
+        fs::remove_dir_all(bundle).expect("remove bundle directory");
+    }
+
+    #[test]
+    fn reports_missing_bundle_and_empty_plugin_name_separately() {
+        let missing = PathBuf::from("missing-midi-plugin.vst3");
+        let missing_error = validate_plugin_selection(&missing, "Logo MIDI")
+            .expect_err("missing bundle should be rejected");
+        assert!(missing_error.contains("bundle does not exist"));
+
+        let existing =
+            std::env::temp_dir().join(format!("rustel-midi-empty-name-{}", std::process::id()));
+        fs::create_dir_all(&existing).expect("create test bundle");
+        let empty_name_error = validate_plugin_selection(&existing, " ")
+            .expect_err("empty plugin name should be rejected");
+        assert!(empty_name_error.contains("Choose a scanned MIDI VST3 plugin"));
+        fs::remove_dir_all(existing).expect("remove test bundle");
     }
 }
 
