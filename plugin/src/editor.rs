@@ -346,6 +346,22 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                             "FM Bell",
                             "await loadOrc(\"local:fm-bell.orc\");\nnote(\"c5 ~ e5 ~ g5 ~ b5 ~\").csoundm(\"fm_bell\").gain(0.50)",
                         ),
+                        (
+                            "Csound Drum Kit",
+                            "await loadOrc(\"local:csound-kick.orc\");\nawait loadOrc(\"local:csound-snare.orc\");\nawait loadOrc(\"local:csound-closed-hat.orc\");\nstack(\n  note(\"c2 ~ c2 ~ c2 ~ c2 ~\").csoundm(\"kick\").gain(0.8),\n  note(\"~ c2 ~ c2 ~ c2 ~ c2\").csoundm(\"snare\").gain(0.62),\n  note(\"c2 c2 c2 c2 c2 c2 c2 c2\").csoundm(\"closed_hat\").gain(0.28)\n)",
+                        ),
+                        (
+                            "Csound Kick",
+                            "await loadOrc(\"local:csound-kick.orc\");\nnote(\"c2 ~ c2 ~\").csoundm(\"kick\").gain(0.8)",
+                        ),
+                        (
+                            "Csound Snare",
+                            "await loadOrc(\"local:csound-snare.orc\");\nnote(\"~ c2 ~ c2\").csoundm(\"snare\").gain(0.62)",
+                        ),
+                        (
+                            "Csound Closed Hat",
+                            "await loadOrc(\"local:csound-closed-hat.orc\");\nnote(\"c2 c2 c2 c2 c2 c2 c2 c2\").csoundm(\"closed_hat\").gain(0.28)",
+                        ),
                     ] {
                         if ui.button(name).clicked() {
                             *params.draft.lock() = source.into();
@@ -708,7 +724,7 @@ impl PluginPickerFilter {
     }
 }
 
-fn is_active_midi_source(plugin: &VstPluginEntry) -> bool {
+fn is_active_midi_source(plugin: &crate::engine::VstPluginEntry) -> bool {
     plugin.midi_source && plugin.scan_succeeded && plugin.scan_error.is_none()
 }
 
@@ -838,22 +854,37 @@ fn draw_patch_editor(
         if ui
             .button(RichText::new("Generate Code").strong())
             .on_hover_text(
-                "Validate this patch and replace the score editor with generated Rustel code",
+                "Validate the patch, use the only instrument declared by a selected ORC when the Csound target is still at its default, and replace the score editor with generated Rustel code.",
             )
             .clicked()
         {
             let orchestra_root = params.csound_orchestra_root.lock().clone();
             match file_ui
                 .patch_graph
-                .generate_code_with_orchestra_root(&orchestra_root)
+                .auto_select_unique_csound_orc_instruments(&orchestra_root)
             {
-                Ok(code) => {
-                    let cursor = code.chars().count();
-                    file_ui.pending_score_update = Some((code, cursor));
-                    file_ui.patch_screen = false;
-                    file_ui.patch_message.clear();
-                    file_ui.message =
-                        "Generated score code. Review it in Score, then press Evaluate.".into();
+                Ok(auto_selected) => {
+                    match file_ui
+                        .patch_graph
+                        .generate_code_with_orchestra_root(&orchestra_root)
+                    {
+                        Ok(code) => {
+                            let cursor = code.chars().count();
+                            file_ui.pending_score_update = Some((code, cursor));
+                            file_ui.patch_screen = false;
+                            file_ui.patch_message.clear();
+                            file_ui.message = if auto_selected.is_empty() {
+                                "Generated score code. Review it in Score, then press Evaluate."
+                                    .into()
+                            } else {
+                                format!(
+                                    "Generated score code using the ORC instrument {}. Review it in Score, then press Evaluate.",
+                                    auto_selected.join(", ")
+                                )
+                            };
+                        }
+                        Err(error) => file_ui.patch_message = error,
+                    }
                 }
                 Err(error) => file_ui.patch_message = error,
             }
@@ -1400,8 +1431,7 @@ fn draw_patch_node_fields(
                     },
                     None => {
                         *patch_message =
-                            "This MIDI plugin is unavailable or has not scanned successfully."
-                                .into();
+                            "Mark this scanned plugin as a MIDI source, then rescan.".into();
                     }
                 }
             }
@@ -2291,10 +2321,7 @@ fn draw_plugin_row(
                     shared.request_vst_preview(plugin);
                 }
             }
-            if plugin.midi_source
-                && plugin.scan_succeeded
-                && plugin.scan_error.is_none()
-                && ui.small_button("Open MIDI").clicked()
+            if plugin.midi_source && plugin.scan_succeeded && ui.small_button("Open MIDI").clicked()
             {
                 if let Err(error) = shared.open_live_midi_editor(plugin) {
                     file_ui.patch_message = error;
@@ -2974,6 +3001,7 @@ mod vst_code_generation_tests {
             PluginPickerFilter::MidiSource
         ));
         let mut failed_midi = midi_effect.clone();
+        failed_midi.scan_succeeded = false;
         failed_midi.scan_error = Some("scan failed".into());
         assert!(!plugin_picker_matches(
             &failed_midi,

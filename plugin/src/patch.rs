@@ -546,6 +546,49 @@ impl PatchGraph {
         Ok(code)
     }
 
+    pub fn auto_select_unique_csound_orc_instruments(
+        &mut self,
+        orchestra_root: &str,
+    ) -> Result<Vec<String>, String> {
+        let mut selected = Vec::new();
+        for node in &mut self.nodes {
+            let PatchNodeKind::Instrument {
+                instrument: InstrumentKind::Csound,
+                value,
+                orc_file: Some(path),
+            } = &mut node.kind
+            else {
+                continue;
+            };
+            let current = value.trim();
+            if !current.is_empty() && !current.eq_ignore_ascii_case("triangle") {
+                continue;
+            }
+
+            let relative = local_orc_path(path, orchestra_root)?;
+            let load = format!(
+                "await loadOrc({});",
+                js_string_literal(&format!("local:{relative}"))
+            );
+            let names =
+                crate::live_csound::instrument_names_from_loaded_orcs(&load, orchestra_root)?;
+            if names.len() == 1 && !names[0].eq_ignore_ascii_case(current) {
+                *value = names[0].clone();
+                selected.push(names[0].clone());
+            } else if names.len() > 1
+                && !names.iter().any(|name| name.eq_ignore_ascii_case(current))
+            {
+                return Err(format!(
+                    "The selected ORC declares multiple instruments ({}). Enter the instrument name in the Csound block before generating code.",
+                    names.join(", ")
+                ));
+            }
+        }
+        selected.sort_unstable();
+        selected.dedup();
+        Ok(selected)
+    }
+
     pub fn to_json(&self) -> Result<String, String> {
         if self.nodes.len() > MAX_PATCH_NODES || self.connections.len() > MAX_PATCH_CONNECTIONS {
             return Err("The patch is too large to save.".into());
@@ -1268,6 +1311,56 @@ mod tests {
         assert!(code.contains("// LIVE MIDI SOURCE: \"Logo MIDI\""));
         assert!(code.contains("// MIDI target: csound \"fm_bass\""));
         assert!(code.contains("await loadOrc(\"local:fm-bass.orc\");"));
+    }
+
+    #[test]
+    fn generate_code_uses_the_single_instrument_from_the_selected_orc() {
+        let mut graph = PatchGraph::default();
+        graph.nodes.clear();
+        graph.connections.clear();
+        let source = graph
+            .add_node(
+                PatchNodeKind::MidiVst {
+                    plugin: "Logo MIDI".into(),
+                    is_effect: true,
+                },
+                [20.0, 24.0],
+            )
+            .expect("MIDI source");
+        let target = graph
+            .add_node(
+                PatchNodeKind::Instrument {
+                    instrument: InstrumentKind::Csound,
+                    value: "triangle".into(),
+                    orc_file: Some("fm-bell.orc".into()),
+                },
+                [220.0, 24.0],
+            )
+            .expect("Csound instrument");
+        let output = graph
+            .add_node(PatchNodeKind::Output, [420.0, 24.0])
+            .expect("output");
+        graph.connect(source, target).expect("MIDI to Csound");
+        graph.connect(target, output).expect("Csound to output");
+
+        let scores = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Scores");
+        let selected = graph
+            .auto_select_unique_csound_orc_instruments(&scores.to_string_lossy())
+            .expect("single ORC instrument is selected");
+        assert_eq!(selected, ["fm_bell"]);
+        assert!(matches!(
+            &graph.nodes[1].kind,
+            PatchNodeKind::Instrument { value, .. } if value == "fm_bell"
+        ));
+
+        let code = graph
+            .generate_code_with_orchestra_root(&scores.to_string_lossy())
+            .expect("FM Bell patch generates");
+        assert!(code.contains("// MIDI target: csound \"fm_bell\""));
+        assert!(code.contains("await loadOrc(\"local:fm-bell.orc\");"));
     }
 
     #[test]

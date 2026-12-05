@@ -192,7 +192,7 @@
     <div class="badges" aria-label="Product details">
       <span class="badge">Windows x64</span>
       <span class="badge">VST3 instrument</span>
-      <span class="badge">Version 0.1.23</span>
+      <span class="badge">Version 0.1.24</span>
       <span class="badge">Manufacturer: Dexter U.S.</span>
       <span class="badge">Csound 6.18.1 bundled</span>
     </div>
@@ -316,7 +316,7 @@ note("c4 ~ e4").vsti("MIDI generator")</code></pre>
           <li>Drag the <strong>⋮⋮</strong> handle on a block to move it. Hold <strong>Space</strong> while dragging the background to pan. Remove a block with its × button, open <strong>Connections</strong> to remove a cable, or choose <strong>Clear all blocks…</strong> to reset the canvas.</li>
           <li>Click <strong>Generate Code</strong>. Rustel validates the graph and replaces the current score draft with generated code. Switch to <strong>Score</strong>, review it, then press <strong>Evaluate</strong>.</li>
         </ol>
-        <p>For Csound, choose <strong>Load ORC from disk…</strong> inside the Csound instrument block, then enter the instrument name declared in that file. The picker opens in the portable <code>Scores</code> folder; ORCs there are saved as relative references and follow the package if it moves. Rustel updates the trusted folder and rebases older saved portable paths when possible. Enable <strong>Allow native Csound</strong>, generate the code, review it in Score, then press <strong>Evaluate</strong>. Only load Csound source you trust.</p>
+        <p>For Csound, choose <strong>Load ORC from disk…</strong> inside the Csound instrument block. When the file declares one instrument and the target is still the default, <strong>Generate Code</strong> selects that instrument name automatically; for files with several instruments, enter the one you want. The picker opens in the portable <code>Scores</code> folder; ORCs there are saved as relative references and follow the package if it moves. Rustel updates the trusted folder and rebases older saved portable paths when possible. Enable <strong>Allow native Csound</strong>, generate the code, review it in Score, then press <strong>Evaluate</strong>. Only load Csound source you trust.</p>
         <p>The default patch is a note pattern connected to a Rustel synth and Audio output. Pattern-driven MIDI can feed one Rustel synth, sample, wavetable, KabelSalat graph, Csound instrument, or hosted VSTi target. The graph is saved in the DAW's plugin state. Generation is one-way: Rustel does not convert handwritten score code back into blocks.</p>
         <h3>Run a free-running MIDI VST3</h3>
         <ol>
@@ -325,7 +325,7 @@ note("c4 ~ e4").vsti("MIDI generator")</code></pre>
           <li>On the MIDI source block, click <strong>Open MIDI VST editor</strong>. Rustel opens the plugin's own editor in a separate window, not a helper control panel.</li>
           <li>Adjust the plugin in its editor. MIDI streaming starts automatically when the editor opens; its note-on, note-off, and velocity events play the connected instrument. Close the editor window to stop.</li>
         </ol>
-        <p>Free-running MIDI supports Rustel synths, scanned VSTi instruments, and Csound instruments. For Csound, choose <strong>Load ORC from disk…</strong> on the instrument block, enter the declared instrument name, and enable <strong>Allow native Csound</strong>. Custom ORCs receive MIDI pitch in <code>p4</code>, velocity (0–127) in <code>p5</code>, and channel (1–16) in <code>p6</code>; the built-in Csound presets receive frequency and velocity-scaled level. Up to 64 voices are tracked. MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Csound uses a 1,024-frame preparation lead (about 21 ms at 48 kHz). The companion MIDI source has its own clock and does not follow the DAW's transport or tempo.</p>
+        <p>Free-running MIDI supports Rustel synths, scanned VSTi instruments, and Csound instruments. For Csound, choose <strong>Load ORC from disk…</strong> on the instrument block and enable <strong>Allow native Csound</strong>. Generate Code selects the sole instrument in a one-instrument ORC when the target is still the default; otherwise enter the declared name. Custom ORCs receive MIDI pitch in <code>p4</code>, velocity (0–127) in <code>p5</code>, and channel (1–16) in <code>p6</code>; the built-in Csound presets receive frequency and velocity-scaled level. Up to 64 voices are tracked. MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Csound uses a 1,024-frame preparation lead (about 21 ms at 48 kHz). The companion MIDI source has its own clock and does not follow the DAW's transport or tempo.</p>
         <p>For an ordinary audio-effect chain, connect a note pattern to an instrument, connect its audio output to a VST3 effect, then connect that effect to Audio output. The current renderer does not apply a downstream audio effect to the separately rendered branch from a hosted MIDI target.</p>
         <pre><code>(note("c3 e3 g3")).vsti("Your instrument").vst("Your effect", { mix: 0.5 })</code></pre>
         <p>Rustel hosts VST3, not VST2. Scanning runs in the scan helper process, but plugin rendering happens in the DAW process; a faulty third-party plugin can still crash or hang the DAW. Only use plugins you trust. Keep <code>RustelVstWorker.exe</code> and <code>RustelMidiHost.exe</code> beside the plugin bundle. The MIDI helper is a separate host for free-running generators; it is not a VST3 plugin.</p>
@@ -399,6 +399,17 @@ note("c4 ~ e4").vsti("MIDI generator")</code></pre>
         <p>Each score loads its matching orchestra with <code>await loadOrc("local:filename.orc")</code> and calls it with <code>.csoundm("instrument_name")</code>. Rustel sends MIDI pitch in <code>p4</code>, velocity-scaled level in <code>p5</code>, and note duration as the Csound event duration.</p>
         <pre><code>await loadOrc("local:fm-electric-piano.orc");
 note("c4 eb4 g4 c5").csoundm("fm_electric_piano").gain(0.55)</code></pre>
+        <h3>Three ready-to-load drum instruments</h3>
+        <p>The portable <code>Scores</code> folder also includes separate kick, snare, and closed hi-hat orchestras, plus a combined drum-kit score:</p>
+        <ul>
+          <li><strong>Kick</strong> — <code>csound-kick.orc</code>, instrument <code>kick</code>, score <code>csound-kick.strudel</code>.</li>
+          <li><strong>Snare</strong> — <code>csound-snare.orc</code>, instrument <code>snare</code>, score <code>csound-snare.strudel</code>.</li>
+          <li><strong>Closed hi-hat</strong> — <code>csound-closed-hat.orc</code>, instrument <code>closed_hat</code>, score <code>csound-closed-hat.strudel</code>.</li>
+          <li><strong>Drum kit groove</strong> — <code>csound-drum-kit.strudel</code>, which loads all three instruments and plays a kick/snare/hat pattern.</li>
+        </ul>
+        <p>Choose <strong>Csound Drum Kit</strong> in the editor's Examples list, or load one of the individual score files. The drum instruments ignore note pitch; MIDI velocity controls their level. In Patch view, loading a single-instrument ORC lets <strong>Generate Code</strong> replace the default <code>triangle</code> target with the instrument name declared in that file.</p>
+        <pre><code>await loadOrc("local:csound-kick.orc");
+note("c2 ~ c2 ~").csoundm("kick").gain(0.8)</code></pre>
         <h3>Load a trusted orchestra file</h3>
         <p>Rustel uses the portable <code>Scores</code> folder by default. For an ORC elsewhere, enter that folder in <strong>Trusted .orc folder</strong>, then load the file in the score:</p>
         <pre><code>await loadOrc("local:voice.orc")</code></pre>

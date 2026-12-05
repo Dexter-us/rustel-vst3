@@ -1,0 +1,2 @@
+await loadOrc("local:csound-kick.orc");
+note("c2 ~ c2 ~").csoundm("kick").gain(0.8)

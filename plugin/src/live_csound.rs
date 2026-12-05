@@ -518,6 +518,38 @@ fn read_loaded_orcs(source: &str, orchestra_root: &str) -> Result<Vec<String>, S
     Ok(sources)
 }
 
+pub(crate) fn instrument_names_from_loaded_orcs(
+    source: &str,
+    orchestra_root: &str,
+) -> Result<Vec<String>, String> {
+    let sources = read_loaded_orcs(source, orchestra_root)?;
+    let mut names = Vec::new();
+    for source in &sources {
+        for line in source.lines() {
+            let line = line.trim_start();
+            if !line
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("instr"))
+            {
+                continue;
+            }
+            let rest = line[5..].trim_start();
+            let name = rest
+                .split(|character: char| character.is_whitespace() || character == ',')
+                .next()
+                .unwrap_or_default();
+            if valid_instrument_name(name)
+                && !names
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(name))
+            {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    Ok(names)
+}
+
 fn load_orc_specifiers(source: &str) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     let executable = source
@@ -652,6 +684,38 @@ mod tests {
         )
         .expect("trusted portable ORC loads");
         assert!(declares_instrument(&source[0], "fm_bass"));
+    }
+
+    #[test]
+    fn loaded_orc_instrument_names_can_be_used_for_patch_defaults() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Scores");
+        let names = instrument_names_from_loaded_orcs(
+            "await loadOrc(\"local:fm-bell.orc\");",
+            root.to_str().unwrap(),
+        )
+        .expect("trusted FM Bell ORC loads");
+        assert_eq!(names, ["fm_bell"]);
+    }
+
+    #[test]
+    fn bundled_drum_orcs_declare_their_patch_target_names() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Scores");
+        for (file, instrument) in [
+            ("csound-kick.orc", "kick"),
+            ("csound-snare.orc", "snare"),
+            ("csound-closed-hat.orc", "closed_hat"),
+        ] {
+            let source = format!("await loadOrc(\"local:{file}\");");
+            let names = instrument_names_from_loaded_orcs(&source, root.to_str().unwrap())
+                .expect("trusted drum ORC loads");
+            assert_eq!(names, [instrument]);
+        }
     }
 
     #[test]

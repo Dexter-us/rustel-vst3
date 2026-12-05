@@ -1,0 +1,2 @@
+await loadOrc("local:csound-closed-hat.orc");
+note("c2 c2 c2 c2 c2 c2 c2 c2").csoundm("closed_hat").gain(0.28)

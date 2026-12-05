@@ -10,11 +10,12 @@ bundle. Rustel creates that folder when needed, so saved scores move with the
 portable files.
 
 The portable ZIP includes three Csound FM instruments and matching Rustel scores
-in Scores/: FM Electric Piano, FM Bass, and FM Bell. In Rustel, enable
-"Allow native Csound", set "Trusted .orc folder" to the full path of Scores,
-then use Load… to open the matching .strudel score and press Evaluate. The
-editor's Examples list also has one-click score snippets. Csound is disabled by
-default; only load orchestra files you trust.
+in Scores/: FM Electric Piano, FM Bass, and FM Bell. It also includes separate
+Kick, Snare, and Closed Hi-Hat instruments and a combined csound-drum-kit.strudel
+example. In Rustel, enable "Allow native Csound", set "Trusted .orc folder" to
+the full path of Scores, then use Load… to open a score or choose a one-click
+example in the editor. Csound is disabled by default; only load orchestra files
+you trust.
 
 In VSTHost, add the extracted folder to the VST3 plugin scan paths and rescan.
 If you prefer the standard VST3 folder, copy Rustel.vst3, RustelVstWorker.exe,
@@ -41,14 +42,13 @@ note-off are supported; MIDI notes use the active score's first basic
 oscillator waveform, or sine if the score has none.
 
 For a free-running MIDI VST3 generator, add its MIDI Source node in Patch and
-leave its MIDI input unconnected. Connect it to a Rustel synth node, generate
-the Patch, and press Evaluate. Then use **Open MIDI VST editor** on the
-source node. The plugin's own editor opens in a separate window and MIDI
-streaming starts automatically. Its live notes play the connected Rustel
-synth. Close the editor window to stop streaming. This live mode currently
-supports Rustel synth nodes; use a Note Pattern for Csound, samples, wavetable,
-graph, and hosted VSTi targets. The helper runs independently of VSTHost's
-transport and tempo.
+leave its MIDI input unconnected. Connect it to a Rustel synth, scanned VSTi,
+or Csound instrument, generate the Patch, and press Evaluate. Then use
+**Open MIDI VST editor** on the source node. The plugin's own editor opens in a
+separate window and MIDI streaming starts automatically. Close the editor
+window to stop streaming. For a Csound target, enable "Allow native Csound" and
+load the matching ORC in the Csound block. The helper runs independently of
+VSTHost's transport and tempo.
 
 The Microsoft Visual C++ 2015–2022 x64 runtime may be needed for Csound. If
 Windows reports a missing VCRUNTIME or MSVCP DLL, install Microsoft's official

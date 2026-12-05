@@ -36,16 +36,16 @@ jobs:
       - name: Check hosted editor audio and Windows window lifecycle
         run: cargo test --manifest-path vendor/rustel-vst3-host/Cargo.toml --locked editor_ -- --test-threads=1
       - name: Build the uniquely selected plugin library
-        run: cargo build --package rustel-vst3@0.1.23 --release --locked
+        run: cargo build --package rustel-vst3@0.1.24 --release --locked
       - name: Prepare the NIH bundler library path
         shell: pwsh
         run: |
           Copy-Item target/release/rustel_vst3.dll `
-            'target/release/rustel_vst3@0.1.23.dll' -Force
+            'target/release/rustel_vst3@0.1.24.dll' -Force
       - name: Build the Windows x64 VST3 bundle
-        run: cargo xtask bundle rustel-vst3@0.1.23 --release --locked
+        run: cargo xtask bundle rustel-vst3@0.1.24 --release --locked
       - name: Build the VST3 scan helper
-        run: cargo build --package rustel-vst3@0.1.23 --bin rustel-vst-worker --release --locked
+        run: cargo build --package rustel-vst3@0.1.24 --bin rustel-vst-worker --release --locked
       - name: Configure the MIDI VST3 host helper
         run: cmake -S midi-host -B midi-host/build -A x64
       - name: Build the MIDI VST3 host helper
@@ -129,7 +129,7 @@ jobs:
             -Uri "https://raw.githubusercontent.com/csound/csound/6.18.1/COPYING" `
             -OutFile $copying
           "CSOUND_COPYING=$copying" >> $env:GITHUB_ENV
-      - name: Validate FM examples with Csound 6.18.1
+      - name: Validate bundled instruments with Csound 6.18.1
         shell: pwsh
         run: |
           $csound = Join-Path $env:CSOUND_RUNTIME "csound.exe"
@@ -140,7 +140,10 @@ jobs:
           $examples = @(
             @{ Instrument = "fm_electric_piano"; Orchestra = "Scores/fm-electric-piano.orc" },
             @{ Instrument = "fm_bass"; Orchestra = "Scores/fm-bass.orc" },
-            @{ Instrument = "fm_bell"; Orchestra = "Scores/fm-bell.orc" }
+            @{ Instrument = "fm_bell"; Orchestra = "Scores/fm-bell.orc" },
+            @{ Instrument = "kick"; Orchestra = "Scores/csound-kick.orc" },
+            @{ Instrument = "snare"; Orchestra = "Scores/csound-snare.orc" },
+            @{ Instrument = "closed_hat"; Orchestra = "Scores/csound-closed-hat.orc" }
           )
           foreach ($example in $examples) {
             if (!(Test-Path $example.Orchestra)) {
@@ -221,6 +224,13 @@ jobs:
             "Scores/fm-bass.strudel",
             "Scores/fm-bell.orc",
             "Scores/fm-bell.strudel",
+            "Scores/csound-kick.orc",
+            "Scores/csound-kick.strudel",
+            "Scores/csound-snare.orc",
+            "Scores/csound-snare.strudel",
+            "Scores/csound-closed-hat.orc",
+            "Scores/csound-closed-hat.strudel",
+            "Scores/csound-drum-kit.strudel",
             "CsoundRuntime/csound64.dll",
             "licenses/CSOUND-COPYING",
             "README-PORTABLE.txt",

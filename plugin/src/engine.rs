@@ -1802,6 +1802,22 @@ mod startup_scan_tests {
                 .contains("Loading saved VST3 scan results")
         );
     }
+
+    #[test]
+    fn explicit_repair_requests_a_fresh_vst_scan() {
+        let shared = Shared::new();
+        shared.scan_vst_plugins.store(false, Ordering::Release);
+        shared.request_vst_repair();
+
+        assert!(shared.scan_vst_plugins.load(Ordering::Acquire));
+        assert!(shared.repair_vst_plugins.load(Ordering::Acquire));
+        assert!(
+            shared
+                .vst_plugins_message
+                .lock()
+                .contains("successful scans will be reused")
+        );
+    }
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ The source passes `cargo check --workspace --locked` on Linux with Rust 1.98.1. 
 - Keep the last accepted phrase when an edit fails.
 - Turn off **Follow DAW** for a free-running preview, if the DAW continues processing audio while stopped.
 - Opt in to **Allow native Csound** to use Rustel's `.csound()`, `.csoundm()`, inline `loadCSound`, and trusted `.orc` files.
-- Choose the **Csound triangle** example or one of the three bundled FM examples in the editor's Examples list.
+- Choose a **Csound triangle**, FM, or drum example in the editor's Examples list.
 
 ## Important: repeating phrases, not an unbounded interpreter
 
@@ -83,9 +83,9 @@ From the repository root:
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo test --workspace --locked -- --test-threads=1
-cargo build --package rustel-vst3@0.1.23 --release --locked
-Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.23.dll' -Force
-cargo xtask bundle rustel-vst3@0.1.23 --release --locked
+cargo build --package rustel-vst3@0.1.24 --release --locked
+Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.24.dll' -Force
+cargo xtask bundle rustel-vst3@0.1.24 --release --locked
 git clone https://github.com/tzfm/rustel.git rustel-cli-source
 git -C rustel-cli-source checkout $(Get-Content rustel-cli-revision.txt)
 git -C rustel-cli-source apply ..\scripts\windows-cli-pulseaudio.patch
@@ -130,7 +130,7 @@ Add an effect by chaining `.vst("Effect Name")` after the sound or instrument. E
 
 `vsti()` sends each score note's pitch, velocity, and duration to a VST3 instrument. `vst()` processes the resulting sound through a VST3 audio effect. VST2 plugins are not supported. Hosted plugin phrases are rendered off the audio callback and then repeat with the selected phrase length; plugin changes take effect after **Evaluate** finishes. The scan runs in the bundled helper process, but actual plugin rendering happens inside the DAW process. Only use plugins you trust; a faulty plugin can still crash or hang the DAW during rendering.
 
-The editor header shows the plugin version, such as **v0.1.23**. Use that label to distinguish this build from older downloads.
+The editor header shows the plugin version, such as **v0.1.24**. Use that label to distinguish this build from older downloads.
 
 ## Visual patch editor
 
@@ -184,7 +184,9 @@ The Windows downloads include the official double-precision Csound 6.18.1 runtim
 
 Csound is **off by default**. Enable **Allow native Csound** only for scores you trust: an orchestra can use native opcodes to access files and run processes with the DAW's permissions. The portable `Scores` folder is selected automatically as **Trusted .orc folder** when the plugin starts; the ORC picker opens there, and ORCs selected from it are saved as relative references so they follow the portable package when it moves. Old saved references to a previous portable `Scores` location are rebased when the matching file is present. Loading or saving an `.orc` in **Csound files…** also sets this folder. Set **Trusted .orc folder** manually only when using ORCs elsewhere, then use `await loadOrc("local:voice.orc")` in the score. The file loader confines text reads to that folder; it cannot restrict what the compiled orchestra does. Inline `loadCSound` definitions need no folder.
 
-The portable package includes three FM instruments and matching `.strudel` scores in `Scores`: **FM Electric Piano** (`fm_electric_piano`), **FM Bass** (`fm_bass`), and **FM Bell** (`fm_bell`). Turn on **Allow native Csound**, load a matching `.strudel` file from the plugin's **Load…** button, and press **Evaluate**. The portable `Scores` folder is trusted automatically. The editor's Examples list also has one-click score snippets. Each orchestra uses Rustel's `.csoundm()` fields: `p4` is fractional MIDI pitch and `p5` is velocity-scaled level.
+The portable package includes three FM instruments and matching `.strudel` scores in `Scores`: **FM Electric Piano** (`fm_electric_piano`), **FM Bass** (`fm_bass`), and **FM Bell** (`fm_bell`). It also includes **Kick** (`kick`), **Snare** (`snare`), and **Closed Hi-Hat** (`closed_hat`) Csound drum instruments, with individual scores and a combined drum-kit groove. Turn on **Allow native Csound**, load a matching `.strudel` file from the plugin's **Load…** button, or choose one of the Csound examples in the editor's Examples list, then press **Evaluate**. The portable `Scores` folder is trusted automatically. Each orchestra uses Rustel's `.csoundm()` fields: `p4` is fractional MIDI pitch and `p5` is velocity-scaled level. The drum instruments ignore pitch and use velocity to set their level.
+
+To play the complete kit from Score, use the **Csound Drum Kit** example or load `Scores/csound-drum-kit.strudel`. It loads the three separate ORCs and layers the kick, snare, and closed hi-hat patterns.
 
 Example Csound score after enabling permission:
 

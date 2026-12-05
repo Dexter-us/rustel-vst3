@@ -1,0 +1,8 @@
+await loadOrc("local:csound-kick.orc");
+await loadOrc("local:csound-snare.orc");
+await loadOrc("local:csound-closed-hat.orc");
+stack(
+  note("c2 ~ c2 ~ c2 ~ c2 ~").csoundm("kick").gain(0.8),
+  note("~ c2 ~ c2 ~ c2 ~ c2").csoundm("snare").gain(0.62),
+  note("c2 c2 c2 c2 c2 c2 c2 c2").csoundm("closed_hat").gain(0.28)
+)

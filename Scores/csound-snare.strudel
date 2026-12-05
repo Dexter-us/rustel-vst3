@@ -1,0 +1,2 @@
+await loadOrc("local:csound-snare.orc");
+note("~ c2 ~ c2").csoundm("snare").gain(0.62)
