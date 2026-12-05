@@ -1820,20 +1820,21 @@ mod vst_entry_repair_tests {
         fs::create_dir_all(&broken).expect("create old bundle");
         fs::create_dir_all(&working).expect("create current bundle");
 
-        let entry = |bundle: PathBuf, scan_ready: bool, scan_error: Option<String>| VstPluginEntry {
-            key: "same-class-id".into(),
-            name: "Logo MIDI".into(),
-            bundle,
-            vendor: "Dexter U.S.".into(),
-            categories: "Fx|MIDI".into(),
-            instrument: false,
-            display_label: String::new(),
-            midi_source: true,
-            order: 0,
-            scan_ready,
-            scan_succeeded: scan_error.is_none(),
-            scan_error,
-        };
+        let entry =
+            |bundle: PathBuf, scan_ready: bool, scan_error: Option<String>| VstPluginEntry {
+                key: "same-class-id".into(),
+                name: "Logo MIDI".into(),
+                bundle,
+                vendor: "Dexter U.S.".into(),
+                categories: "Fx|MIDI".into(),
+                instrument: false,
+                display_label: String::new(),
+                midi_source: true,
+                order: 0,
+                scan_ready,
+                scan_succeeded: scan_error.is_none(),
+                scan_error,
+            };
         let (repaired, stats) = reconcile_vst_entries(vec![
             entry(broken, false, Some("stale copy".into())),
             entry(working.clone(), true, None),

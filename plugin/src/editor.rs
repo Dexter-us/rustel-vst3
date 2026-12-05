@@ -760,9 +760,9 @@ fn draw_patch_editor(
     let instrument_count = plugins.iter().filter(|plugin| plugin.instrument).count();
     let effect_count = plugins.iter().filter(|plugin| !plugin.instrument).count();
     let midi_source_count = plugins
-                .iter()
-                .filter(|plugin| is_active_midi_source(plugin))
-                .count();
+        .iter()
+        .filter(|plugin| is_active_midi_source(plugin))
+        .count();
     ui.horizontal_wrapped(|ui| {
         if ui.button("＋ Notes").clicked() {
             new_node = Some(PatchNodeKind::NotePattern {
@@ -1400,7 +1400,8 @@ fn draw_patch_node_fields(
                     },
                     None => {
                         *patch_message =
-                            "This MIDI plugin is unavailable or has not scanned successfully.".into();
+                            "This MIDI plugin is unavailable or has not scanned successfully."
+                                .into();
                     }
                 }
             }
@@ -2319,10 +2320,7 @@ fn draw_plugin_row(
             };
             let can_add_to_midi_index = plugin.scan_succeeded || plugin.midi_source;
             if ui
-                .add_enabled(
-                    can_add_to_midi_index,
-                    egui::Button::new(midi_index_label),
-                )
+                .add_enabled(can_add_to_midi_index, egui::Button::new(midi_index_label))
                 .clicked()
             {
                 plugin.midi_source = !plugin.midi_source;
