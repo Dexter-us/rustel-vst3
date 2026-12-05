@@ -47,8 +47,11 @@ or Csound instrument, generate the Patch, and press Evaluate. Then use
 **Open MIDI VST editor** on the source node. The plugin's own editor opens in a
 separate window and MIDI streaming starts automatically. Close the editor
 window to stop streaming. For a Csound target, enable "Allow native Csound" and
-load the matching ORC in the Csound block. The helper runs independently of
-VSTHost's transport and tempo.
+load the matching ORC in the Csound block. To split one MIDI source across the
+drum kit, load Scores/live-midi-drum-kit.strudel or add three Csound blocks in
+Patch and assign channel 1 to kick, channel 2 to snare, and channel 3 to
+closed_hat. The MIDI VST must emit notes on those channels. The helper runs
+independently of VSTHost's transport and tempo.
 
 The Microsoft Visual C++ 2015–2022 x64 runtime may be needed for Csound. If
 Windows reports a missing VCRUNTIME or MSVCP DLL, install Microsoft's official

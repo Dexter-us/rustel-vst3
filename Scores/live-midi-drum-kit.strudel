@@ -1,0 +1,7 @@
+// LIVE MIDI SOURCE: "Logo MIDI"
+// MIDI route: channel 1 csound "kick"
+// MIDI route: channel 2 csound "snare"
+// MIDI route: channel 3 csound "closed_hat"
+await loadOrc("local:csound-kick.orc");
+await loadOrc("local:csound-snare.orc");
+await loadOrc("local:csound-closed-hat.orc");

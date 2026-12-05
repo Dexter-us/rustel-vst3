@@ -36,16 +36,16 @@ jobs:
       - name: Check hosted editor audio and Windows window lifecycle
         run: cargo test --manifest-path vendor/rustel-vst3-host/Cargo.toml --locked editor_ -- --test-threads=1
       - name: Build the uniquely selected plugin library
-        run: cargo build --package rustel-vst3@0.1.24 --release --locked
+        run: cargo build --package rustel-vst3@0.1.25 --release --locked
       - name: Prepare the NIH bundler library path
         shell: pwsh
         run: |
           Copy-Item target/release/rustel_vst3.dll `
-            'target/release/rustel_vst3@0.1.24.dll' -Force
+            'target/release/rustel_vst3@0.1.25.dll' -Force
       - name: Build the Windows x64 VST3 bundle
-        run: cargo xtask bundle rustel-vst3@0.1.24 --release --locked
+        run: cargo xtask bundle rustel-vst3@0.1.25 --release --locked
       - name: Build the VST3 scan helper
-        run: cargo build --package rustel-vst3@0.1.24 --bin rustel-vst-worker --release --locked
+        run: cargo build --package rustel-vst3@0.1.25 --bin rustel-vst-worker --release --locked
       - name: Configure the MIDI VST3 host helper
         run: cmake -S midi-host -B midi-host/build -A x64
       - name: Build the MIDI VST3 host helper
@@ -124,6 +124,10 @@ jobs:
             }
           }
           "CSOUND_RUNTIME=$runtime" >> $env:GITHUB_ENV
+          "RUSTEL_CSOUND_LIBRARY=$(Join-Path $runtime 'csound64.dll')" >> $env:GITHUB_ENV
+          "OPCODE6DIR64=$runtime" >> $env:GITHUB_ENV
+          "RUSTEL_REQUIRE_CSOUND=1" >> $env:GITHUB_ENV
+          $runtime >> $env:GITHUB_PATH
           $copying = Join-Path $env:RUNNER_TEMP "CSOUND-COPYING"
           Invoke-WebRequest `
             -Uri "https://raw.githubusercontent.com/csound/csound/6.18.1/COPYING" `
@@ -157,6 +161,8 @@ jobs:
               throw "Csound 6.18.1 rejected $($example.Orchestra)."
             }
           }
+      - name: Validate live Csound MIDI routing helpers
+        run: cargo test --package rustel-vst3@0.1.25 live_csound::tests::generated_channel_routed_midi_helpers_compile_with_csound_when_available -- --exact --nocapture
       - name: Assemble download
         shell: pwsh
         run: |
@@ -231,6 +237,7 @@ jobs:
             "Scores/csound-closed-hat.orc",
             "Scores/csound-closed-hat.strudel",
             "Scores/csound-drum-kit.strudel",
+            "Scores/live-midi-drum-kit.strudel",
             "CsoundRuntime/csound64.dll",
             "licenses/CSOUND-COPYING",
             "README-PORTABLE.txt",

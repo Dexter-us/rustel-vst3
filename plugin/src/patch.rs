@@ -177,6 +177,8 @@ pub struct PatchNode {
     pub kind: PatchNodeKind,
     #[serde(default)]
     pub collapsed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_channel: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -248,6 +250,7 @@ impl PatchGraph {
             position: [finite_position(position[0]), finite_position(position[1])],
             kind,
             collapsed: false,
+            midi_channel: None,
         });
         Ok(id)
     }
@@ -378,6 +381,23 @@ impl PatchGraph {
             if !node.position[0].is_finite() || !node.position[1].is_finite() {
                 return Err("A node has an invalid canvas position.".into());
             }
+            if node
+                .midi_channel
+                .is_some_and(|channel| !(1..=16).contains(&channel))
+            {
+                return Err("Csound MIDI channels must be between 1 and 16.".into());
+            }
+            if node.midi_channel.is_some()
+                && !matches!(
+                    node.kind,
+                    PatchNodeKind::Instrument {
+                        instrument: InstrumentKind::Csound,
+                        ..
+                    }
+                )
+            {
+                return Err("Only Csound instrument nodes can filter a live MIDI channel.".into());
+            }
             validate_node_text(&node.kind)?;
         }
         let output_nodes = self
@@ -476,6 +496,7 @@ impl PatchGraph {
             .expect("validated output");
         let mut branches = Vec::new();
         let mut midi_target = None;
+        let mut midi_routes = Vec::new();
         let mut live_midi_source = None;
         for wire in self
             .connections
@@ -494,15 +515,44 @@ impl PatchGraph {
                     );
                 }
             }
+            for route in branch.midi_routes {
+                if midi_routes
+                    .iter()
+                    .any(|(channel, _): &(u8, String)| *channel == route.0)
+                {
+                    return Err(format!(
+                        "MIDI channel {} has more than one Csound target. Give each drum instrument its own channel.",
+                        route.0
+                    ));
+                }
+                midi_routes.push(route);
+            }
             if let Some(source) = branch.live_midi_source {
-                if live_midi_source.replace(source).is_some() {
+                if live_midi_source
+                    .as_ref()
+                    .is_some_and(|existing| existing != &source)
+                {
                     return Err("A patch can have only one live MIDI VST3 source.".into());
                 }
+                live_midi_source.get_or_insert(source);
             }
             branches.push(branch.code);
         }
+        if !midi_routes.is_empty() && midi_target.is_some() {
+            return Err(
+                "Use channel-specific routes for every Csound instrument, or use one target for all channels."
+                    .into(),
+            );
+        }
+        if live_midi_source.is_some() && branches.iter().any(|code| !code.trim().is_empty()) {
+            return Err(
+                "A free-running MIDI Patch cannot mix in note-pattern audio branches.".into(),
+            );
+        }
+        branches.retain(|code| !code.trim().is_empty());
         branches.sort();
         let body = match branches.as_slice() {
+            [] if !midi_routes.is_empty() || midi_target.is_some() => String::new(),
             [] => return Err("Connect at least one instrument to Audio output.".into()),
             [only] => only.clone(),
             many => format!("stack(\n  {}\n)", many.join(",\n  ")),
@@ -514,7 +564,15 @@ impl PatchGraph {
                 js_string_literal(&source)
             ));
         }
-        if let Some(target) = midi_target {
+        if !midi_routes.is_empty() {
+            midi_routes.sort_by_key(|(channel, target)| (*channel, target.clone()));
+            for (channel, target) in midi_routes {
+                lines.push(format!(
+                    "// MIDI route: channel {channel} csound {}",
+                    js_string_literal(&target)
+                ));
+            }
+        } else if let Some(target) = midi_target {
             lines.push(format!("// MIDI target: {target}"));
         }
         let mut orc_files = self
@@ -645,6 +703,7 @@ impl PatchGraph {
                 code: expression.trim().to_owned(),
                 signal: PortKind::Midi,
                 midi_target: None,
+                midi_routes: Vec::new(),
                 hosted_midi_source: false,
                 live_midi_source: None,
             },
@@ -655,6 +714,7 @@ impl PatchGraph {
                         code: String::new(),
                         signal: PortKind::Midi,
                         midi_target: None,
+                        midi_routes: Vec::new(),
                         hosted_midi_source: true,
                         live_midi_source: Some(plugin.clone()),
                     });
@@ -668,6 +728,7 @@ impl PatchGraph {
                     code: format!("({}).{method}({})", input.code, js_string_literal(plugin)),
                     signal: PortKind::Midi,
                     midi_target: input.midi_target,
+                    midi_routes: input.midi_routes,
                     hosted_midi_source: true,
                     live_midi_source: None,
                 }
@@ -680,15 +741,34 @@ impl PatchGraph {
                     return Err("An instrument needs a MIDI input.".into());
                 }
                 if input.hosted_midi_source {
-                    if input.midi_target.is_some() {
+                    if input.midi_target.is_some() || !input.midi_routes.is_empty() {
                         return Err(
                             "Only one MIDI source can feed an instrument in this patch.".into()
                         );
                     }
+                    if node.midi_channel.is_some() && input.live_midi_source.is_none() {
+                        return Err(
+                            "Live MIDI channel routing requires an unconnected, free-running MIDI VST3 source."
+                                .into(),
+                        );
+                    }
+                    let midi_channel = if *instrument == InstrumentKind::Csound
+                        && input.live_midi_source.is_some()
+                    {
+                        node.midi_channel
+                    } else {
+                        None
+                    };
+                    let (midi_target, midi_routes) = if let Some(channel) = midi_channel {
+                        (None, vec![(channel, value.trim().to_owned())])
+                    } else {
+                        (Some(instrument.midi_target(value.trim())?), Vec::new())
+                    };
                     GeneratedExpression {
                         code: input.code,
                         signal: PortKind::Audio,
-                        midi_target: Some(instrument.midi_target(value.trim())?),
+                        midi_target,
+                        midi_routes,
                         hosted_midi_source: true,
                         live_midi_source: input.live_midi_source,
                     }
@@ -715,6 +795,7 @@ impl PatchGraph {
                         code,
                         signal: PortKind::Audio,
                         midi_target: None,
+                        midi_routes: Vec::new(),
                         hosted_midi_source: false,
                         live_midi_source: None,
                     }
@@ -729,13 +810,16 @@ impl PatchGraph {
                         port.label()
                     ));
                 }
-                if input.midi_target.is_some() && port == PortKind::Audio {
+                if (input.midi_target.is_some() || !input.midi_routes.is_empty())
+                    && port == PortKind::Audio
+                {
                     return Err("An effect cannot be added after a hosted MIDI target in the current score renderer.".into());
                 }
                 GeneratedExpression {
                     code: format!("({}){}", input.code, suffix.trim()),
                     signal: port,
                     midi_target: input.midi_target,
+                    midi_routes: input.midi_routes,
                     hosted_midi_source: input.hosted_midi_source,
                     live_midi_source: input.live_midi_source,
                 }
@@ -745,7 +829,7 @@ impl PatchGraph {
                 if input.signal != PortKind::Audio {
                     return Err("A VST3 effect needs an audio input.".into());
                 }
-                if input.midi_target.is_some() {
+                if input.midi_target.is_some() || !input.midi_routes.is_empty() {
                     return Err("A VST3 effect cannot follow a hosted MIDI target in the current score renderer.".into());
                 }
                 let parameters = parameters.trim();
@@ -758,6 +842,7 @@ impl PatchGraph {
                     code: format!("({}).vst({args})", input.code),
                     signal: PortKind::Audio,
                     midi_target: None,
+                    midi_routes: Vec::new(),
                     hosted_midi_source: false,
                     live_midi_source: None,
                 }
@@ -817,6 +902,7 @@ struct GeneratedExpression {
     code: String,
     signal: PortKind,
     midi_target: Option<String>,
+    midi_routes: Vec<(u8, String)>,
     hosted_midi_source: bool,
     live_midi_source: Option<String>,
 }
@@ -1311,6 +1397,95 @@ mod tests {
         assert!(code.contains("// LIVE MIDI SOURCE: \"Logo MIDI\""));
         assert!(code.contains("// MIDI target: csound \"fm_bass\""));
         assert!(code.contains("await loadOrc(\"local:fm-bass.orc\");"));
+    }
+
+    #[test]
+    fn one_live_midi_source_can_route_channels_to_separate_csound_instruments() {
+        let mut graph = PatchGraph::default();
+        graph.nodes.clear();
+        graph.connections.clear();
+        let source = graph
+            .add_node(
+                PatchNodeKind::MidiVst {
+                    plugin: "Logo MIDI".into(),
+                    is_effect: true,
+                },
+                [20.0, 24.0],
+            )
+            .expect("MIDI source");
+        let output = graph
+            .add_node(PatchNodeKind::Output, [620.0, 24.0])
+            .expect("output");
+        let scores = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Scores");
+        for (channel, instrument, orc_file, y) in [
+            (1, "kick", "csound-kick.orc", 24.0),
+            (2, "snare", "csound-snare.orc", 160.0),
+            (3, "closed_hat", "csound-closed-hat.orc", 296.0),
+        ] {
+            let target = graph
+                .add_node(
+                    PatchNodeKind::Instrument {
+                        instrument: InstrumentKind::Csound,
+                        value: instrument.into(),
+                        orc_file: Some(orc_file.into()),
+                    },
+                    [320.0, y],
+                )
+                .expect("Csound instrument");
+            graph
+                .nodes
+                .iter_mut()
+                .find(|node| node.id == target)
+                .expect("target node")
+                .midi_channel = Some(channel);
+            graph.connect(source, target).expect("MIDI channel cable");
+            graph.connect(target, output).expect("audio output cable");
+        }
+
+        let code = graph
+            .generate_code_with_orchestra_root(&scores.to_string_lossy())
+            .expect("channel-routed drum Patch generates");
+        assert!(code.contains("// LIVE MIDI SOURCE: \"Logo MIDI\""));
+        assert!(code.contains("// MIDI route: channel 1 csound \"kick\""));
+        assert!(code.contains("// MIDI route: channel 2 csound \"snare\""));
+        assert!(code.contains("// MIDI route: channel 3 csound \"closed_hat\""));
+        assert!(code.contains("await loadOrc(\"local:csound-kick.orc\");"));
+        assert!(code.contains("await loadOrc(\"local:csound-snare.orc\");"));
+        assert!(code.contains("await loadOrc(\"local:csound-closed-hat.orc\");"));
+
+        let json = graph.to_json().expect("save channel assignments");
+        let restored = PatchGraph::from_json(&json).expect("restore channel assignments");
+        assert_eq!(
+            restored
+                .nodes
+                .iter()
+                .filter_map(|node| node.midi_channel)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+
+        let second = graph
+            .nodes
+            .iter_mut()
+            .find(|node| {
+                matches!(
+                    node.kind,
+                    PatchNodeKind::Instrument {
+                        instrument: InstrumentKind::Csound,
+                        ..
+                    }
+                ) && node.midi_channel == Some(2)
+            })
+            .expect("second channel target");
+        second.midi_channel = Some(1);
+        assert!(
+            graph
+                .generate_code_with_orchestra_root(&scores.to_string_lossy())
+                .is_err()
+        );
     }
 
     #[test]

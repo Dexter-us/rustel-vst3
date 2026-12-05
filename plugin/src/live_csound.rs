@@ -27,6 +27,20 @@ const EVENT_QUEUE_CAPACITY: usize = 4096;
 const PREPARE_LEAD_FRAMES: u64 = 1024;
 const MAX_ORC_BYTES: u64 = 1024 * 1024;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MidiTargetRoute {
+    /// MIDI channel 1–16, or `None` for every channel.
+    pub channel: Option<u8>,
+    pub target: String,
+}
+
+#[derive(Clone)]
+struct RuntimeRoute {
+    channel: Option<u8>,
+    on_name: String,
+    off_name: String,
+}
+
 #[derive(Clone, Copy)]
 enum Incoming {
     Midi {
@@ -43,9 +57,29 @@ struct ReadyScore {
     generation: u64,
 }
 
-/// Builds and starts a separate Csound instance for one named instrument.
+/// Builds a Csound instance routing every MIDI channel to one named instrument.
 pub(crate) fn prepare(
     target: &str,
+    score_source: &str,
+    orchestra_root: &str,
+    sample_rate: u32,
+    cancelled: &AtomicBool,
+) -> Result<LiveCsoundProcessor, String> {
+    prepare_routes(
+        &[MidiTargetRoute {
+            channel: None,
+            target: target.to_owned(),
+        }],
+        score_source,
+        orchestra_root,
+        sample_rate,
+        cancelled,
+    )
+}
+
+/// Builds a Csound instance that routes individual incoming channels to instruments.
+pub(crate) fn prepare_routes(
+    routes: &[MidiTargetRoute],
     score_source: &str,
     orchestra_root: &str,
     sample_rate: u32,
@@ -54,30 +88,76 @@ pub(crate) fn prepare(
     if cancelled.load(Ordering::Acquire) {
         return Err("Score evaluation was cancelled.".into());
     }
-    if !valid_instrument_name(target) {
-        return Err(
-            "Live Csound target must be an instrument name using letters, digits, and underscores."
-                .into(),
-        );
+    if routes.is_empty() {
+        return Err("Add at least one Csound MIDI channel route.".into());
     }
+    if routes.len() > 16 {
+        return Err("Csound live MIDI can route at most one target per MIDI channel.".into());
+    }
+    let mut channels = std::collections::HashSet::with_capacity(routes.len());
+    for route in routes {
+        if route
+            .channel
+            .is_some_and(|channel| !(1..=16).contains(&channel))
+        {
+            return Err("Csound MIDI routes must use channels 1 through 16.".into());
+        }
+        if route.channel.is_none() && routes.len() > 1 {
+            return Err(
+                "A route for all MIDI channels cannot be combined with channel-specific routes."
+                    .into(),
+            );
+        }
+        if let Some(channel) = route.channel
+            && !channels.insert(channel)
+        {
+            return Err(format!(
+                "MIDI channel {channel} has more than one Csound target."
+            ));
+        }
+        if !valid_instrument_name(&route.target) {
+            return Err(
+                "Live Csound targets must use instrument names with letters, digits, and underscores."
+                    .into(),
+            );
+        }
+    }
+
     let mut sources = read_loaded_orcs(score_source, orchestra_root)?;
-    let builtin = is_builtin(target)
-        && !sources
-            .iter()
-            .any(|source| declares_instrument(source, target));
-    if sources.is_empty() && !builtin {
-        return Err(format!(
-            "Live Csound instrument '{target}' needs an ORC file loaded with await loadOrc(\"local:...\")."
+    let mut runtime_routes = Vec::with_capacity(routes.len());
+    for route in routes {
+        let builtin = is_builtin(&route.target)
+            && !sources
+                .iter()
+                .any(|source| declares_instrument(source, &route.target));
+        if sources.is_empty() && !builtin {
+            return Err(format!(
+                "Live Csound instrument '{}' needs an ORC file loaded with await loadOrc(\"local:...\").",
+                route.target
+            ));
+        }
+        if !builtin
+            && !sources
+                .iter()
+                .any(|source| declares_instrument(source, &route.target))
+        {
+            return Err(format!(
+                "The loaded Csound ORC files do not declare an instrument named '{}'.",
+                route.target
+            ));
+        }
+        let (on_name, off_name) = helper_names(&sources);
+        sources.push(helper_orchestra(
+            &route.target,
+            builtin,
+            &on_name,
+            &off_name,
         ));
-    }
-    if !builtin
-        && !sources
-            .iter()
-            .any(|source| declares_instrument(source, target))
-    {
-        return Err(format!(
-            "The loaded Csound ORC files do not declare an instrument named '{target}'."
-        ));
+        runtime_routes.push(RuntimeRoute {
+            channel: route.channel,
+            on_name,
+            off_name,
+        });
     }
     if sources.iter().any(|source| source.contains("#include")) {
         return Err(
@@ -86,13 +166,11 @@ pub(crate) fn prepare(
         );
     }
 
-    let (on_name, off_name) = helper_names(&sources);
-    sources.push(helper_orchestra(target, builtin, &on_name, &off_name));
     let program = Program::compile(&sources)
-        .map_err(|error| format!("Could not compile live Csound instrument '{target}': {error}"))?;
+        .map_err(|error| format!("Could not compile the live Csound MIDI routes: {error}"))?;
     let insert = program
         .instance(sample_rate)
-        .map_err(|error| format!("Could not start live Csound instrument '{target}': {error}"))?;
+        .map_err(|error| format!("Could not start live Csound MIDI routes: {error}"))?;
 
     let incoming = Arc::new(ArrayQueue::new(EVENT_QUEUE_CAPACITY));
     let ready = Arc::new(ArrayQueue::new(EVENT_QUEUE_CAPACITY));
@@ -112,8 +190,7 @@ pub(crate) fn prepare(
                 worker_ready,
                 worker_running,
                 worker_generation,
-                on_name,
-                off_name,
+                runtime_routes,
             )
         })
         .map_err(|error| format!("Could not start live Csound MIDI worker: {error}"))?;
@@ -200,8 +277,7 @@ fn prepare_events(
     ready: Arc<ArrayQueue<ReadyScore>>,
     running: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
-    on_name: String,
-    off_name: String,
+    routes: Vec<RuntimeRoute>,
 ) {
     let mut voices = VoiceMap::default();
     let mut current_generation = generation.load(Ordering::Acquire);
@@ -227,12 +303,15 @@ fn prepare_events(
                     note,
                     velocity,
                 } if velocity.is_finite() && velocity > 0.0 => {
-                    let started = voices.start(channel, note);
+                    let Some(route_index) = route_for_channel(&routes, channel) else {
+                        continue;
+                    };
+                    let started = voices.start(channel, note, route_index);
                     if let Some(stolen) = started.stolen {
                         prepare_note_off(
                             &program,
                             &ready,
-                            &off_name,
+                            &routes[stolen.route_index].off_name,
                             stolen,
                             frame,
                             current_generation,
@@ -243,7 +322,7 @@ fn prepare_events(
                         &program,
                         &ready,
                         Event {
-                            instrument: Instrument::Named(on_name.clone()),
+                            instrument: Instrument::Named(routes[route_index].on_name.clone()),
                             p4: f64::from(started.voice.tag),
                             p5: f64::from(note),
                             p6: midi,
@@ -259,7 +338,7 @@ fn prepare_events(
                         prepare_note_off(
                             &program,
                             &ready,
-                            &off_name,
+                            &routes[slot.route_index].off_name,
                             slot,
                             frame,
                             current_generation,
@@ -272,6 +351,14 @@ fn prepare_events(
     }
 }
 
+fn route_for_channel(routes: &[RuntimeRoute], channel: u8) -> Option<usize> {
+    let midi_channel = u16::from(channel.min(15)) + 1;
+    routes
+        .iter()
+        .position(|route| route.channel == Some(midi_channel as u8))
+        .or_else(|| routes.iter().position(|route| route.channel.is_none()))
+}
+
 #[derive(Clone, Copy)]
 struct VoiceSlot {
     slot: usize,
@@ -279,6 +366,7 @@ struct VoiceSlot {
     order: u64,
     channel: u8,
     note: u8,
+    route_index: usize,
 }
 
 struct StartedVoice {
@@ -305,7 +393,7 @@ impl Default for VoiceMap {
 }
 
 impl VoiceMap {
-    fn start(&mut self, channel: u8, note: u8) -> StartedVoice {
+    fn start(&mut self, channel: u8, note: u8, route_index: usize) -> StartedVoice {
         let index = self
             .slots
             .iter()
@@ -331,6 +419,7 @@ impl VoiceMap {
             order: self.next_order,
             channel,
             note,
+            route_index,
         };
         self.slots[index] = Some(voice);
         self.by_key[key_index(channel, note)].push_back(index);
@@ -609,27 +698,115 @@ mod tests {
     #[test]
     fn voice_slots_pair_note_ons_and_note_offs_by_channel_and_pitch() {
         let mut voices = VoiceMap::default();
-        let first = voices.start(0, 60);
-        let second = voices.start(1, 60);
+        let first = voices.start(0, 60, 2);
+        let second = voices.start(1, 60, 1);
         assert_eq!(first.voice.slot, 0);
         assert_eq!(second.voice.slot, 1);
         assert_ne!(first.voice.tag, second.voice.tag);
-        assert_eq!(voices.stop(1, 60).unwrap().slot, 1);
-        assert_eq!(voices.stop(0, 60).unwrap().slot, 0);
+        let second_off = voices.stop(1, 60).unwrap();
+        let first_off = voices.stop(0, 60).unwrap();
+        assert_eq!(second_off.slot, 1);
+        assert_eq!(second_off.route_index, 1);
+        assert_eq!(first_off.slot, 0);
+        assert_eq!(first_off.route_index, 2);
+    }
+
+    #[test]
+    fn live_midi_channel_selects_a_csound_target_or_ignores_unmapped_channels() {
+        let routes = vec![
+            RuntimeRoute {
+                channel: Some(1),
+                on_name: "OnKick".into(),
+                off_name: "OffKick".into(),
+            },
+            RuntimeRoute {
+                channel: Some(2),
+                on_name: "OnSnare".into(),
+                off_name: "OffSnare".into(),
+            },
+            RuntimeRoute {
+                channel: Some(3),
+                on_name: "OnHat".into(),
+                off_name: "OffHat".into(),
+            },
+        ];
+
+        assert_eq!(route_for_channel(&routes, 0), Some(0));
+        assert_eq!(route_for_channel(&routes, 1), Some(1));
+        assert_eq!(route_for_channel(&routes, 2), Some(2));
+        assert_eq!(route_for_channel(&routes, 15), None);
+        assert_eq!(
+            route_for_channel(
+                &[RuntimeRoute {
+                    channel: None,
+                    on_name: "OnAll".into(),
+                    off_name: "OffAll".into(),
+                }],
+                15
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn live_csound_routes_reject_duplicate_channels_and_ambiguous_fallbacks() {
+        let cancelled = AtomicBool::new(false);
+        let duplicate = match prepare_routes(
+            &[
+                MidiTargetRoute {
+                    channel: Some(1),
+                    target: "kick".into(),
+                },
+                MidiTargetRoute {
+                    channel: Some(1),
+                    target: "snare".into(),
+                },
+            ],
+            "",
+            "",
+            48_000,
+            &cancelled,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("duplicate channel targets are ambiguous"),
+        };
+        assert!(duplicate.contains("more than one Csound target"));
+
+        let fallback = match prepare_routes(
+            &[
+                MidiTargetRoute {
+                    channel: None,
+                    target: "kick".into(),
+                },
+                MidiTargetRoute {
+                    channel: Some(2),
+                    target: "snare".into(),
+                },
+            ],
+            "",
+            "",
+            48_000,
+            &cancelled,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("wildcard and channel-specific targets are ambiguous"),
+        };
+        assert!(fallback.contains("cannot be combined"));
     }
 
     #[test]
     fn voice_pool_steals_oldest_slot_and_releases_previous_key() {
         let mut voices = VoiceMap::default();
         for note in 0..VOICE_COUNT as u8 {
-            voices.start(0, note);
+            voices.start(0, note, 0);
         }
-        let next = voices.start(1, 64);
+        let next = voices.start(1, 64, 1);
         assert_eq!(next.voice.slot, 0);
         assert_eq!(
             next.stolen.map(|voice| (voice.channel, voice.note)),
             Some((0, 0))
         );
+        assert_eq!(next.stolen.map(|voice| voice.route_index), Some(0));
         assert!(voices.stop(0, 0).is_none());
         assert_eq!(voices.stop(1, 64).unwrap().slot, 0);
     }
@@ -733,28 +910,29 @@ mod tests {
     }
 
     #[test]
-    fn generated_live_midi_helpers_compile_with_csound_when_available() {
+    fn generated_channel_routed_midi_helpers_compile_with_csound_when_available() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .join("Scores");
         let mut sources = read_loaded_orcs(
-            "await loadOrc(\"local:fm-bass.orc\");",
+            "await loadOrc(\"local:csound-kick.orc\");\nawait loadOrc(\"local:csound-snare.orc\");\nawait loadOrc(\"local:csound-closed-hat.orc\");",
             root.to_str().unwrap(),
         )
-        .expect("portable FM orchestra loads");
-        sources.push(helper_orchestra(
-            "fm_bass",
-            false,
-            "RustelLiveMidiOnTest",
-            "RustelLiveMidiOffTest",
-        ));
+        .expect("portable drum orchestras load");
+        for target in ["kick", "snare", "closed_hat"] {
+            let (on_name, off_name) = helper_names(&sources);
+            sources.push(helper_orchestra(target, false, &on_name, &off_name));
+        }
         if let Err(error) = Program::compile(&sources) {
             if error.contains("Csound 6 is not available") {
+                if std::env::var_os("RUSTEL_REQUIRE_CSOUND").is_some() {
+                    panic!("the required Csound runtime is unavailable: {error}");
+                }
                 eprintln!("Skipping live Csound compile check: Csound is not installed.");
                 return;
             }
-            panic!("generated live MIDI Csound helpers must compile: {error}");
+            panic!("generated channel-routed Csound helpers must compile: {error}");
         }
     }
 }

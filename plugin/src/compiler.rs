@@ -192,6 +192,60 @@ fn midi_target(source: &str) -> Result<Option<HostedMidiTarget>, String> {
     Ok(target)
 }
 
+fn csound_midi_routes(source: &str) -> Result<Vec<crate::live_csound::MidiTargetRoute>, String> {
+    let mut routes = Vec::new();
+    let mut channels = std::collections::HashSet::new();
+    for line in source.lines() {
+        let Some(value) = line.trim().strip_prefix("// MIDI route: ") else {
+            continue;
+        };
+        let value = value.trim().strip_prefix("channel ").ok_or_else(|| {
+            "Csound MIDI route must start with 'channel 1' through 'channel 16'.".to_owned()
+        })?;
+        let (channel, target) = value
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| "Csound MIDI route needs a channel and instrument.".to_owned())?;
+        let channel = channel
+            .parse::<u8>()
+            .ok()
+            .filter(|channel| (1..=16).contains(channel))
+            .ok_or_else(|| "Csound MIDI routes must use channels 1 through 16.".to_owned())?;
+        let (kind, target) = target
+            .trim()
+            .split_once(char::is_whitespace)
+            .ok_or_else(|| {
+                "Csound MIDI route needs the type 'csound' and an instrument name.".to_owned()
+            })?;
+        if !kind.eq_ignore_ascii_case("csound") {
+            return Err(
+                "Channel-specific live MIDI routes currently support Csound instruments only."
+                    .into(),
+            );
+        }
+        let target = unquote_target_payload(target.trim());
+        if target.is_empty()
+            || target.chars().any(char::is_control)
+            || !target
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(
+                "Csound MIDI route names must use letters, digits, and underscores.".into(),
+            );
+        }
+        if !channels.insert(channel) {
+            return Err(format!(
+                "MIDI channel {channel} has more than one Csound target."
+            ));
+        }
+        routes.push(crate::live_csound::MidiTargetRoute {
+            channel: Some(channel),
+            target: target.to_owned(),
+        });
+    }
+    Ok(routes)
+}
+
 fn live_midi_source(source: &str) -> Result<Option<String>, String> {
     let mut selected = None;
     for line in source.lines() {
@@ -853,8 +907,17 @@ pub fn compile(
     }
     let live_source = live_midi_source(source)?;
     let midi_target = midi_target(source)?;
+    let csound_routes = csound_midi_routes(source)?;
+    if !csound_routes.is_empty() && midi_target.is_some() {
+        return Err(
+            "Use either one 'MIDI target' or multiple 'MIDI route' lines, not both.".into(),
+        );
+    }
+    if !csound_routes.is_empty() && live_source.is_none() {
+        return Err("Csound channel routes need a live MIDI VST3 source.".into());
+    }
     let uses_vst = !rustel_runtime::vst::names_in_source(source).is_empty();
-    if midi_target.is_some() && !uses_vst && live_source.is_none() {
+    if (midi_target.is_some() || !csound_routes.is_empty()) && !uses_vst && live_source.is_none() {
         return Err("A MIDI target needs a hosted VST3 MIDI source in the score.".into());
     }
     if let Some(source_name) = live_source {
@@ -870,37 +933,71 @@ pub fn compile(
             );
         }
         let mut vst_editors = Vec::new();
-        let (synth, live_vsti, live_csound) = match midi_target {
-            Some(HostedMidiTarget::Rustel(synth)) => (synth, None, None),
-            Some(HostedMidiTarget::Vsti(target_name)) => {
-                crate::portable_vst::configure(vst3_folders, cancelled)?;
-                let (live_vsti, editor) =
-                    prepare_live_vsti_target(&target_name, sample_rate, cancelled)?;
-                vst_editors.push(editor);
-                (RustelMidiSynth::Sine, Some(live_vsti), None)
+        let (synth, live_vsti, live_csound) = if !csound_routes.is_empty() {
+            if !allow_csound {
+                return Err("Enable Csound support before routing live MIDI to Csound.".into());
             }
-            Some(HostedMidiTarget::Csound(target_name)) => {
-                if !allow_csound {
-                    return Err("Enable Csound support before routing live MIDI to Csound.".into());
+            let live_csound = crate::live_csound::prepare_routes(
+                &csound_routes,
+                source,
+                orchestra_root,
+                sample_rate,
+                cancelled,
+            )?;
+            (RustelMidiSynth::Sine, None, Some(live_csound))
+        } else {
+            match midi_target {
+                Some(HostedMidiTarget::Rustel(synth)) => (synth, None, None),
+                Some(HostedMidiTarget::Vsti(target_name)) => {
+                    crate::portable_vst::configure(vst3_folders, cancelled)?;
+                    let (live_vsti, editor) =
+                        prepare_live_vsti_target(&target_name, sample_rate, cancelled)?;
+                    vst_editors.push(editor);
+                    (RustelMidiSynth::Sine, Some(live_vsti), None)
                 }
-                let live_csound = crate::live_csound::prepare(
-                    &target_name,
-                    source,
-                    orchestra_root,
-                    sample_rate,
-                    cancelled,
-                )?;
-                (RustelMidiSynth::Sine, None, Some(live_csound))
+                Some(HostedMidiTarget::Csound(target_name)) => {
+                    if !allow_csound {
+                        return Err(
+                            "Enable Csound support before routing live MIDI to Csound.".into()
+                        );
+                    }
+                    let live_csound = crate::live_csound::prepare(
+                        &target_name,
+                        source,
+                        orchestra_root,
+                        sample_rate,
+                        cancelled,
+                    )?;
+                    (RustelMidiSynth::Sine, None, Some(live_csound))
+                }
+                Some(_) => {
+                    return Err(
+                        "Free-running MIDI can target a Rustel synth, hosted VSTi, or Csound instrument. Connect one of those instrument types."
+                            .into(),
+                    );
+                }
+                None => {
+                    return Err("Choose a Rustel synth, hosted VSTi, or Csound instrument as the live MIDI target.".into());
+                }
             }
-            Some(_) => {
-                return Err(
-                    "Free-running MIDI can target a Rustel synth, hosted VSTi, or Csound instrument. Connect one of those instrument types."
-                        .into(),
-                );
-            }
-            None => {
-                return Err("Choose a Rustel synth, hosted VSTi, or Csound instrument as the live MIDI target.".into());
-            }
+        };
+        let diagnostics = if csound_routes.is_empty() {
+            format!("Live MIDI source: {source_name}. Open its editor and start streaming.")
+        } else {
+            let routes = csound_routes
+                .iter()
+                .map(|route| {
+                    format!(
+                        "ch {} → {}",
+                        route.channel.unwrap_or_default(),
+                        route.target
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Live MIDI source: {source_name}. Csound routes: {routes}. Unmapped channels are ignored."
+            )
         };
         return Ok(Box::new(PreparedPlan {
             backend: ScalarBackend::prepared(sample_rate, 64)?,
@@ -921,9 +1018,7 @@ pub fn compile(
             period_beats,
             rendered_bpm: bpm,
             sample_rate,
-            diagnostics: format!(
-                "Live MIDI source: {source_name}. Open its editor and start streaming."
-            ),
+            diagnostics,
         }));
     }
     if matches!(midi_target.as_ref(), Some(HostedMidiTarget::Csound(_))) && !allow_csound {
@@ -1365,6 +1460,39 @@ mod midi_routing_tests {
     }
 
     #[test]
+    fn parses_channel_specific_csound_midi_routes() {
+        let routes = csound_midi_routes(
+            "// MIDI route: channel 1 csound \"kick\"\n// MIDI route: channel 2 csound \"snare\"\n// MIDI route: channel 3 csound \"closed_hat\"",
+        )
+        .expect("drum routes parse");
+        assert_eq!(
+            routes,
+            [
+                crate::live_csound::MidiTargetRoute {
+                    channel: Some(1),
+                    target: "kick".into()
+                },
+                crate::live_csound::MidiTargetRoute {
+                    channel: Some(2),
+                    target: "snare".into()
+                },
+                crate::live_csound::MidiTargetRoute {
+                    channel: Some(3),
+                    target: "closed_hat".into()
+                }
+            ]
+        );
+        assert!(csound_midi_routes("// MIDI route: channel 0 csound \"kick\"").is_err());
+        assert!(
+            csound_midi_routes(
+                "// MIDI route: channel 1 csound \"kick\"\n// MIDI route: channel 1 csound \"snare\""
+            )
+            .is_err()
+        );
+        assert!(csound_midi_routes("// MIDI route: channel 1 vsti \"Other synth\"").is_err());
+    }
+
+    #[test]
     fn parses_a_single_live_midi_source_marker() {
         assert_eq!(
             live_midi_source("// LIVE MIDI SOURCE: \"MIDI \\\"Generator\\\"\""),
@@ -1434,6 +1562,44 @@ mod midi_routing_tests {
             Ok(_) => panic!("live Csound must require explicit permission"),
         };
         assert!(error.contains("Enable Csound support"));
+    }
+
+    #[test]
+    fn live_csound_channel_routes_require_native_csound_permission() {
+        let error = match compile(
+            "// LIVE MIDI SOURCE: \"Logo MIDI\"\n// MIDI route: channel 1 csound \"kick\"\n// MIDI route: channel 2 csound \"snare\"",
+            48_000,
+            120.0,
+            2,
+            4,
+            false,
+            "",
+            "",
+            &AtomicBool::new(false),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("live channel routing must require explicit Csound permission"),
+        };
+        assert!(error.contains("Enable Csound support"));
+    }
+
+    #[test]
+    fn live_csound_channel_routes_require_a_live_midi_source() {
+        let error = match compile(
+            "// MIDI route: channel 1 csound \"kick\"",
+            48_000,
+            120.0,
+            2,
+            4,
+            true,
+            "",
+            "",
+            &AtomicBool::new(false),
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("channel routes without a live source should be rejected"),
+        };
+        assert!(error.contains("need a live MIDI VST3 source"));
     }
 
     #[test]

@@ -83,9 +83,9 @@ From the repository root:
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo test --workspace --locked -- --test-threads=1
-cargo build --package rustel-vst3@0.1.24 --release --locked
-Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.24.dll' -Force
-cargo xtask bundle rustel-vst3@0.1.24 --release --locked
+cargo build --package rustel-vst3@0.1.25 --release --locked
+Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.25.dll' -Force
+cargo xtask bundle rustel-vst3@0.1.25 --release --locked
 git clone https://github.com/tzfm/rustel.git rustel-cli-source
 git -C rustel-cli-source checkout $(Get-Content rustel-cli-revision.txt)
 git -C rustel-cli-source apply ..\scripts\windows-cli-pulseaudio.patch
@@ -130,7 +130,7 @@ Add an effect by chaining `.vst("Effect Name")` after the sound or instrument. E
 
 `vsti()` sends each score note's pitch, velocity, and duration to a VST3 instrument. `vst()` processes the resulting sound through a VST3 audio effect. VST2 plugins are not supported. Hosted plugin phrases are rendered off the audio callback and then repeat with the selected phrase length; plugin changes take effect after **Evaluate** finishes. The scan runs in the bundled helper process, but actual plugin rendering happens inside the DAW process. Only use plugins you trust; a faulty plugin can still crash or hang the DAW during rendering.
 
-The editor header shows the plugin version, such as **v0.1.24**. Use that label to distinguish this build from older downloads.
+The editor header shows the plugin version, such as **v0.1.25**. Use that label to distinguish this build from older downloads.
 
 ## Visual patch editor
 
@@ -188,6 +188,8 @@ The portable package includes three FM instruments and matching `.strudel` score
 
 To play the complete kit from Score, use the **Csound Drum Kit** example or load `Scores/csound-drum-kit.strudel`. It loads the three separate ORCs and layers the kick, snare, and closed hi-hat patterns.
 
+To split one free-running MIDI generator across the kit, use the **Live MIDI Drum Kit** example or load `Scores/live-midi-drum-kit.strudel`. It routes MIDI channel 1 to `kick`, channel 2 to `snare`, and channel 3 to `closed_hat`. The MIDI generator must actually emit notes on those channels; notes sent only on channel 1 will play only the kick. In Patch, connect one MIDI VST3 source to each Csound block, select a different **Live MIDI channel** on each block, and load the matching ORCs.
+
 Example Csound score after enabling permission:
 
 ```javascript
@@ -202,6 +204,18 @@ note("c4 ~ e4").vsti("MIDI generator")
 ```
 
 This route maps MIDI pitch to Csound's fractional MIDI-note `p4` and velocity to `p5`; note-off controls the event duration. Enable **Allow native Csound**. Csound routing supports up to 1,024 generated notes per phrase. Rustel renders Csound phrases off the audio callback. The rendered phrase repeats at its chosen tempo; changing DAW tempo prepares a new render off-thread, and playback stays silent until that render is ready rather than pitch-shifting the orchestra. Rendered phrases are limited to 128 MiB of stereo float audio.
+
+For a live MIDI source, channel-specific Csound routes use one directive per channel:
+
+```javascript
+// LIVE MIDI SOURCE: "Logo MIDI"
+// MIDI route: channel 1 csound "kick"
+// MIDI route: channel 2 csound "snare"
+// MIDI route: channel 3 csound "closed_hat"
+await loadOrc("local:csound-kick.orc");
+await loadOrc("local:csound-snare.orc");
+await loadOrc("local:csound-closed-hat.orc");
+```
 
 ## Current limits
 

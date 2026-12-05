@@ -351,6 +351,10 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                             "await loadOrc(\"local:csound-kick.orc\");\nawait loadOrc(\"local:csound-snare.orc\");\nawait loadOrc(\"local:csound-closed-hat.orc\");\nstack(\n  note(\"c2 ~ c2 ~ c2 ~ c2 ~\").csoundm(\"kick\").gain(0.8),\n  note(\"~ c2 ~ c2 ~ c2 ~ c2\").csoundm(\"snare\").gain(0.62),\n  note(\"c2 c2 c2 c2 c2 c2 c2 c2\").csoundm(\"closed_hat\").gain(0.28)\n)",
                         ),
                         (
+                            "Live MIDI Drum Kit",
+                            "// LIVE MIDI SOURCE: \"Logo MIDI\"\n// MIDI route: channel 1 csound \"kick\"\n// MIDI route: channel 2 csound \"snare\"\n// MIDI route: channel 3 csound \"closed_hat\"\nawait loadOrc(\"local:csound-kick.orc\");\nawait loadOrc(\"local:csound-snare.orc\");\nawait loadOrc(\"local:csound-closed-hat.orc\");",
+                        ),
+                        (
                             "Csound Kick",
                             "await loadOrc(\"local:csound-kick.orc\");\nnote(\"c2 ~ c2 ~\").csoundm(\"kick\").gain(0.8)",
                         ),
@@ -1225,6 +1229,7 @@ fn draw_patch_editor(
                                     actions.changed |= draw_patch_node_fields(
                                         ui,
                                         &mut node.kind,
+                                        &mut node.midi_channel,
                                         id,
                                         shared,
                                         &mut file_ui.folder_picker,
@@ -1376,6 +1381,7 @@ fn draw_patch_editor(
 fn draw_patch_node_fields(
     ui: &mut egui::Ui,
     kind: &mut PatchNodeKind,
+    midi_channel: &mut Option<u8>,
     id: u64,
     shared: &Shared,
     folder_picker: &mut Option<FolderPicker>,
@@ -1461,6 +1467,9 @@ fn draw_patch_node_fields(
             if previous != *instrument {
                 *value = default_instrument_value(*instrument, shared);
                 *orc_file = None;
+                if *instrument != InstrumentKind::Csound {
+                    *midi_channel = None;
+                }
                 changed = true;
             }
             match instrument {
@@ -1481,6 +1490,33 @@ fn draw_patch_node_fields(
                         .changed();
                 }
                 InstrumentKind::Csound => {
+                    if midi_input_connected {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small("Live MIDI channel");
+                            let selected = midi_channel
+                                .map(|channel| format!("Channel {channel}"))
+                                .unwrap_or_else(|| "All channels".into());
+                            egui::ComboBox::from_id_salt(("rustel-patch-midi-channel", id))
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    changed |= ui
+                                        .selectable_value(midi_channel, None, "All channels")
+                                        .changed();
+                                    for channel in 1..=16 {
+                                        changed |= ui
+                                            .selectable_value(
+                                                midi_channel,
+                                                Some(channel),
+                                                format!("Channel {channel}"),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        });
+                        ui.small(
+                            "Choose a different channel on each Csound block to split one MIDI source.",
+                        );
+                    }
                     ui.small("Pick an ORC from disk, then enter its instrument name.");
                     ui.horizontal_wrapped(|ui| {
                         if ui
