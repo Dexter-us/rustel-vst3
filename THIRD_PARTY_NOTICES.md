@@ -7,7 +7,7 @@ This is an independent plugin project, not an official Rustel, Strudel, or Stein
 - Project: https://github.com/tzfm/rustel
 - Copyright: Rustel contributors
 - License: AGPL-3.0-or-later
-- Revision: `c60f974b4bc4f3e1fbb79d7982089aa15451b6fe`
+- Revision: `caed23c06736e865e5ab0032584221596b231888`
 - Attribution and component notices: `licenses/RUSTEL-NOTICE.md` for the plugin, `licenses/RUSTEL-CLI-NOTICE.md` for the CLI package
 - The Windows package includes `Rustel-CLI-Source.zip` with the corresponding upstream CLI source.
 

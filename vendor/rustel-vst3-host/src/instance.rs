@@ -18,11 +18,14 @@ use vst3::Steinberg::*;
 use vst3::{ComPtr, ComWrapper};
 
 use crate::com::{
-    Changes, Events, Handler, HostApp, MAX_CHANGES, MAX_EVENTS, Stream, pointer, wide_to_string,
+    Changes, Events, Handler, MAX_CHANGES, MAX_EVENTS, Stream, pointer, wide_to_string,
 };
 use crate::host::MidiCapture;
 use crate::module::{ClassInfo, Module};
-use crate::{Job, MidiOutputEvent, ParamInfo, ParamRole, canonical, preset};
+use crate::{
+    Job, MIDI_CC_PITCHBEND, MidiCcInfo, MidiOutputEvent, ParamInfo, ParamRole, canonical,
+    midi_controller_key, midi_controller_name, preset,
+};
 
 /// The engine gives an insert from 1 to 128 frames in one call.
 pub(crate) const MAX_BLOCK: usize = 128;
@@ -299,7 +302,6 @@ pub(crate) struct Whole {
     /// The cell of the copy, shared with the handler.
     state: Arc<CopyState>,
     _handler: ComWrapper<Handler>,
-    _host: ComWrapper<HostApp>,
     _module: Arc<Module>,
 }
 
@@ -345,7 +347,6 @@ impl Loaded {
         restart_asked: Arc<AtomicBool>,
         midi_capture: Option<MidiCapture>,
     ) -> Result<Self, String> {
-        let host = ComWrapper::new(HostApp);
         let cell = Arc::new(CopyState {
             restart_asked,
             midi_capture,
@@ -353,8 +354,7 @@ impl Loaded {
             ..CopyState::default()
         });
         let handler = Handler::new(Arc::clone(&cell));
-        let context: *mut FUnknown = pointer::<_, IHostApplication>(&host).cast();
-        module.set_host(context);
+        let context = module.host_context();
 
         let component: ComPtr<IComponent> = module
             .create(&class.cid)
@@ -381,7 +381,6 @@ impl Loaded {
                 separate_controller = true;
             }
         }
-
         let mut connection = None;
         if let Some(controller) = &controller {
             unsafe { controller.setComponentHandler(pointer(&handler)) };
@@ -406,7 +405,6 @@ impl Loaded {
             running: None,
             state: cell,
             _handler: handler,
-            _host: host,
             _module: module,
         }));
         // The controller starts from the state of the processor.
@@ -506,15 +504,57 @@ impl Loaded {
         params
     }
 
-    /// The value the plugin has now for each of `params`, in the order of
+    /// Reads the plugin's MIDI CC, aftertouch, and pitch bend parameter
+    /// mappings via `IMidiMapping` on event bus 0, channel 0.
+    pub(crate) fn midi_mappings(&self) -> Vec<MidiCcInfo> {
+        let Some(controller) = &self.controller else {
+            return Vec::new();
+        };
+        let Some(mapping) = controller.cast::<IMidiMapping>() else {
+            return Vec::new();
+        };
+        let mut mappings = Vec::new();
+        for controller_number in 0..=MIDI_CC_PITCHBEND {
+            let mut id: ParamID = 0;
+            // SAFETY: `id` is a valid out-pointer and `mapping` lives on the
+            // plugin thread during load.
+            let found = unsafe {
+                mapping.getMidiControllerAssignment(0, 0, controller_number as CtrlNumber, &mut id)
+            };
+            if found != kResultOk {
+                continue;
+            }
+            let fallback = if controller_number == MIDI_CC_PITCHBEND {
+                0.5
+            } else {
+                0.0
+            };
+            let raw = unsafe { controller.getParamNormalized(id) };
+            let default = if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                fallback
+            };
+            mappings.push(MidiCcInfo {
+                controller: controller_number,
+                param_id: id,
+                key: midi_controller_key(controller_number),
+                name: midi_controller_name(controller_number),
+                default,
+            });
+        }
+        mappings
+    }
+
+    /// The value the plugin has now for each parameter ID, in the order of
     /// the parameter numbers.
-    fn param_values(&self, params: &[ParamInfo]) -> Box<[(u32, f64)]> {
+    fn param_values(&self, ids: impl Iterator<Item = u32>) -> Box<[(u32, f64)]> {
         let Some(controller) = &self.controller else {
             return Box::default();
         };
-        let value =
-            |param: &ParamInfo| (param.id, unsafe { controller.getParamNormalized(param.id) });
-        let mut values: Vec<(u32, f64)> = params.iter().map(value).collect();
+        let mut values: Vec<(u32, f64)> = ids
+            .map(|id| (id, unsafe { controller.getParamNormalized(id) }))
+            .collect();
         values.sort_by_key(|value| value.0);
         values.dedup_by_key(|value| value.0);
         values.into_boxed_slice()
@@ -628,8 +668,8 @@ impl Loaded {
         };
     }
 
-    /// Prepares the plugin for audio at one sample rate. `params` are the
-    /// parameters a score sets: the copy keeps their values at this time.
+    /// Prepares the plugin for audio at one sample rate. `param_ids` are the
+    /// score parameters and MIDI mappings whose current values the copy keeps.
     /// With `offline`, the copy of a render runs in the offline mode, or in
     /// real time when the plugin refuses that mode.
     pub(crate) fn activate(
@@ -639,7 +679,7 @@ impl Loaded {
         offline: bool,
         retire: Sender<Job>,
         running: Arc<AtomicUsize>,
-        params: &[ParamInfo],
+        param_ids: impl Iterator<Item = u32>,
     ) -> Result<Instance, String> {
         let sample32 = SymbolicSampleSizes_::kSample32 as i32;
         if unsafe { self.processor.canProcessSampleSize(sample32) } != kResultOk {
@@ -679,7 +719,7 @@ impl Loaded {
         }
         // The plugin turned on after each restart request it made so far.
         self.state.latency_changed.store(false, Ordering::Relaxed);
-        let at_start = self.param_values(params);
+        let at_start = self.param_values(param_ids);
         self.active.set(true);
         unsafe { self.processor.setProcessing(1) };
         running.fetch_add(1, Ordering::Relaxed);

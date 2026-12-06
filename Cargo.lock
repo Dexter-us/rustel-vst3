@@ -153,7 +153,7 @@ dependencies = [
  "addr2line",
  "cfg-if",
  "libc",
- "miniz_oxide",
+ "miniz_oxide 0.9.1",
  "object",
  "rustc-demangle",
  "windows-link",
@@ -427,12 +427,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "const-oid"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
-
-[[package]]
 name = "convert_case"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -529,15 +523,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crc32fast"
-version = "1.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
-dependencies = [
- "cfg-if",
-]
-
-[[package]]
 name = "crossbeam"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -621,7 +606,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer",
- "const-oid",
  "crypto-common",
 ]
 
@@ -812,17 +796,6 @@ name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
-
-[[package]]
-name = "flate2"
-version = "1.1.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
-dependencies = [
- "crc32fast",
- "miniz_oxide",
- "zlib-rs",
-]
 
 [[package]]
 name = "foldhash"
@@ -1452,12 +1425,20 @@ checksum = "207d755f4cb882d20c4da58d707ca9130a0c9bc5061f657a4f299b8e36362b7a"
 
 [[package]]
 name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
+
+[[package]]
+name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
 dependencies = [
  "adler2",
- "simd-adler32",
 ]
 
 [[package]]
@@ -2160,7 +2141,6 @@ dependencies = [
  "oxc_data_structures",
  "oxc_diagnostics",
  "oxc_ecmascript",
- "oxc_regular_expression",
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
@@ -2591,8 +2571,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-audio"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "rustel-kabel",
  "rustfft",
@@ -2601,21 +2581,19 @@ dependencies = [
 
 [[package]]
 name = "rustel-core"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "dragonbox_ecma",
- "flate2",
- "once_cell",
+ "miniz_oxide 0.8.9",
  "rustel-fraction",
- "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "rustel-csound"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "libloading",
  "rustel-audio",
@@ -2623,8 +2601,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-engine"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "rustel-audio",
  "rustel-core",
@@ -2639,8 +2617,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-fraction"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -2648,8 +2626,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-jsruntime"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "num-bigint",
  "num-traits",
@@ -2664,8 +2642,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-kabel"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "serde",
  "serde_json",
@@ -2673,17 +2651,16 @@ dependencies = [
 
 [[package]]
 name = "rustel-midi"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "libc",
- "rustel-core",
 ]
 
 [[package]]
 name = "rustel-mini"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
@@ -2691,8 +2668,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-runtime"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "libc",
  "mach2",
@@ -2704,6 +2681,7 @@ dependencies = [
  "rustel-midi",
  "rustel-mini",
  "rustel-scheduler",
+ "rustel-score",
  "rustel-smf",
  "rustel-talkit",
  "rustel-transpiler",
@@ -2722,17 +2700,22 @@ dependencies = [
 
 [[package]]
 name = "rustel-scheduler"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "rustel-core",
  "rustel-fraction",
 ]
 
 [[package]]
+name = "rustel-score"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
+
+[[package]]
 name = "rustel-smf"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "midly",
  "rustel-core",
@@ -2745,8 +2728,8 @@ source = "git+https://github.com/tzfm/rustel-talkit.git?tag=v0.1.1#6d6e5cd1bf81c
 
 [[package]]
 name = "rustel-transpiler"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -2757,12 +2740,13 @@ dependencies = [
  "oxc_span",
  "oxc_syntax",
  "rustel-mini",
+ "rustel-score",
 ]
 
 [[package]]
 name = "rustel-voice"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "rustel-audio",
  "rustel-core",
@@ -2804,8 +2788,8 @@ dependencies = [
 
 [[package]]
 name = "rustel-vst3-fixture"
-version = "0.1.6"
-source = "git+https://github.com/tzfm/rustel.git?rev=c60f974b4bc4f3e1fbb79d7982089aa15451b6fe#c60f974b4bc4f3e1fbb79d7982089aa15451b6fe"
+version = "0.1.13"
+source = "git+https://github.com/tzfm/rustel.git?rev=caed23c06736e865e5ab0032584221596b231888#caed23c06736e865e5ab0032584221596b231888"
 dependencies = [
  "vst3",
 ]
@@ -3018,12 +3002,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "simd-adler32"
-version = "0.3.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "simd_cesu8"
@@ -4197,12 +4175,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
 ]
-
-[[package]]
-name = "zlib-rs"
-version = "0.6.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b268e58e7c693d7c271f93ffc4ba3b380412554231c85bf61ca7af91042a4112"
 
 [[package]]
 name = "zmij"

@@ -7,16 +7,16 @@ resolver = "2"
 version = "0.1.26"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-rust-version = "1.98.1"
+rust-version = "1.100.0"
 repository = "https://github.com/Dexter-us/rustel-vst3"
 
 [workspace.dependencies]
 nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
 nih_plug_xtask = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
-rustel-engine = { git = "https://github.com/tzfm/rustel.git", rev = "c60f974b4bc4f3e1fbb79d7982089aa15451b6fe", default-features = false, features = ["session"] }
-rustel-runtime = { git = "https://github.com/tzfm/rustel.git", rev = "c60f974b4bc4f3e1fbb79d7982089aa15451b6fe", default-features = false, features = ["vst"] }
-rustel-csound = { git = "https://github.com/tzfm/rustel.git", rev = "c60f974b4bc4f3e1fbb79d7982089aa15451b6fe" }
+rustel-engine = { git = "https://github.com/tzfm/rustel.git", rev = "caed23c06736e865e5ab0032584221596b231888", default-features = false, features = ["session"] }
+rustel-runtime = { git = "https://github.com/tzfm/rustel.git", rev = "caed23c06736e865e5ab0032584221596b231888", default-features = false, features = ["vst"] }
+rustel-csound = { git = "https://github.com/tzfm/rustel.git", rev = "caed23c06736e865e5ab0032584221596b231888" }
 
 [patch."https://github.com/RustAudio/baseview.git"]
 baseview = { path = "vendor/baseview" }

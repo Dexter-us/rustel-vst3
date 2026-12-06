@@ -3,6 +3,7 @@ use rustel_engine::{
     ScoreImportAccess, Session, SessionConfig,
     audio::{CompactKabelControls, InsertNote, InsertSlot, OnsetEvent, ScalarBackend},
 };
+use rustel_runtime::Language;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -373,7 +374,7 @@ fn render_midi_to_csound(
     let notes = pair_midi_notes(events, phrase_frames);
     let source = csound_midi_source(target_name, &notes, phrase_cycles, phrase_frames)?;
     session
-        .evaluate_no_fallback_cancellable(&source, cancelled)
+        .evaluate_cancellable(&source, Language::Strudel, cancelled)
         .map_err(|error| format!("Could not prepare Csound MIDI target: {error}"))?;
     let cps = f64::from(phrase_cycles) / duration_secs;
     session.retime(0.0, cps, 0.0);
@@ -473,7 +474,7 @@ fn render_midi_to_rustel(
     }
 
     session
-        .evaluate_no_fallback_cancellable(&source, cancelled)
+        .evaluate_cancellable(&source, Language::Strudel, cancelled)
         .map_err(|error| format!("Could not prepare the Rustel MIDI target: {error}"))?;
     session.retime(0.0, f64::from(phrase_cycles) / duration_secs, 0.0);
     let audio = session
@@ -1064,7 +1065,7 @@ pub fn compile(
         .set_query_hap_budget(MAX_EVENTS as u64)
         .map_err(|error| error.to_string())?;
     session
-        .evaluate_no_fallback_cancellable(source, cancelled)
+        .evaluate_cancellable(source, Language::Strudel, cancelled)
         .map_err(|error| error.to_string())?;
     // The DAW, not setcps/setcpm in a score, owns the clock.
     session.retime(0.0, cps, 0.0);
@@ -1364,7 +1365,7 @@ mod editor_playback_tests {
                 session.enable_default_samples().unwrap();
                 let cancelled = AtomicBool::new(false);
                 session
-                    .evaluate_no_fallback_cancellable(source, &cancelled)
+                    .evaluate_cancellable(source, Language::Strudel, &cancelled)
                     .unwrap();
                 host.wait_idle();
                 let events = session.schedule_audio_through(0.0, 1.0, 48_000).unwrap();
@@ -1745,7 +1746,7 @@ mod midi_routing_tests {
                     )
                     .expect("session");
                     session
-                        .evaluate_no_fallback_cancellable(&source, &AtomicBool::new(false))
+                        .evaluate_cancellable(&source, Language::Strudel, &AtomicBool::new(false))
                         .expect("target score evaluates");
                     session.retime(0.0, 1.0, 0.0);
                     let pcm = session.render_pcm(1.0).expect("target renders");
@@ -1861,7 +1862,7 @@ mod tests {
                 .expect("generated target source")
                 .replace(".csoundm(\"tri\")", ".s(\"sine\")");
                 session
-                    .evaluate_no_fallback_cancellable(&source, &cancelled)
+                    .evaluate_cancellable(&source, Language::Strudel, &cancelled)
                     .expect("timed pattern");
                 session.retime(0.0, 1.0, 0.0);
                 let events = session
@@ -1892,8 +1893,9 @@ mod tests {
                         .with_score_import_access(access),
                 )
                 .expect("test session");
-                let orchestra = session.evaluate_no_fallback_cancellable(
+                let orchestra = session.evaluate_cancellable(
                     "loadCSound`instr tri\\na1 poscil p5, cpsmidinn(p4)\\nouts a1, a1\\nendin`",
+                    Language::Strudel,
                     &cancelled,
                 );
                 if orchestra
@@ -1917,7 +1919,7 @@ mod tests {
                 )
                 .expect("target source");
                 session
-                    .evaluate_no_fallback_cancellable(&source, &cancelled)
+                    .evaluate_cancellable(&source, Language::Strudel, &cancelled)
                     .expect("target score should reuse the orchestra");
                 session.retime(0.0, 1.0, 0.0);
                 let events = session

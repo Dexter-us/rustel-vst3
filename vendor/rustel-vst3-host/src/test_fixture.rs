@@ -8,8 +8,19 @@ pub fn install(root: &std::path::Path) {
     let suffix = std::env::consts::DLL_SUFFIX;
     let expected = folder.join(format!("{prefix}{suffix}"));
     if !expected.is_file() {
-        let compiled = std::fs::read_dir(folder)
-            .unwrap()
+        let mut search = vec![folder.to_path_buf()];
+        let mut ancestor = folder;
+        while let Some(parent) = ancestor.parent() {
+            let deps = parent.join("deps");
+            if deps.is_dir() && !search.contains(&deps) {
+                search.push(deps);
+            }
+            ancestor = parent;
+        }
+        let compiled = search
+            .iter()
+            .filter_map(|directory| std::fs::read_dir(directory).ok())
+            .flatten()
             .filter_map(Result::ok)
             .find(|entry| {
                 let name = entry.file_name();

@@ -6,7 +6,7 @@ Plugin manufacturer: **Dexter U.S.**
 
 **Status: early prototype.** Source implementation is available. A successful Windows Actions run produces a development bundle; that is not a claim of DAW compatibility or a stable release. Native window and Windows DAW testing are still required.
 
-The source passes `cargo check --workspace --locked` on Linux with Rust 1.98.1. The focused audio check verifies that a prepared four-note synth phrase produces finite, audible stereo samples and that invalid JavaScript is refused.
+The source is checked with Rust 1.100.0. The focused audio check verifies that a prepared four-note synth phrase produces finite, audible stereo samples and that invalid JavaScript is refused.
 
 ## What this version does
 
@@ -75,7 +75,7 @@ If Actions is still running or failed, no verified Windows download is available
 
 ## Build from source
 
-Install Git, Rust **1.98.1**, and Visual Studio Build Tools with the **Desktop development with C++** workload and Windows SDK. Rustel's QuickJS dependency compiles C code, so the native C toolchain is required.
+Install Git, Rust **1.100.0**, and Visual Studio Build Tools with the **Desktop development with C++** workload and Windows SDK. Rustel's QuickJS dependency compiles C code, so the native C toolchain is required.
 
 From the repository root:
 
@@ -236,7 +236,7 @@ await loadOrc("local:csound-closed-hat.orc");
 - `xtask`: NIH-plug bundle generation.
 - `.github/workflows/windows.yml`: Windows compilation, focused checks, and download packaging.
 
-The plugin engine and bundled CLI are pinned to Rustel revision `c60f974b4bc4f3e1fbb79d7982089aa15451b6fe`; `Cargo.lock` pins the plugin dependency graph. The package includes the matching upstream CLI source archive and notices. It also includes the unmodified official Csound 6.18.1 Windows runtime; see `CSOUND-RUNTIME-NOTICE.md` and `licenses/CSOUND-COPYING`. The plugin does not open a second audio device or require a web server, account, API key, or network access during playback.
+The plugin engine and bundled CLI are pinned to Rustel revision `caed23c06736e865e5ab0032584221596b231888`; `Cargo.lock` pins the plugin dependency graph. The package includes the matching upstream CLI source archive and notices. It also includes the unmodified official Csound 6.18.1 Windows runtime; see `CSOUND-RUNTIME-NOTICE.md` and `licenses/CSOUND-COPYING`. The plugin does not open a second audio device or require a web server, account, API key, or network access during playback.
 
 ## License
 
