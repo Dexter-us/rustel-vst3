@@ -33,24 +33,30 @@ jobs:
         run: cargo fmt --manifest-path vendor/rustel-vst3-host/Cargo.toml --all -- --check
       - name: Check the plugin
         run: cargo check --workspace --locked
-      - name: Build the VST3 test fixture library
+      - name: Build VST3 test fixture libraries
         shell: pwsh
         run: |
-          $metadataJson = cargo metadata --format-version 1 --locked
-          if ($LASTEXITCODE -ne 0) {
-            throw "Cargo metadata failed while locating the VST3 test fixture."
-          }
-          $metadata = $metadataJson | ConvertFrom-Json
-          $fixture = $metadata.packages |
-            Where-Object { $_.name -eq "rustel-vst3-fixture" } |
-            Select-Object -First 1
-          if (!$fixture) {
-            throw "Cargo metadata did not include rustel-vst3-fixture."
-          }
-          cargo build --manifest-path $fixture.manifest_path `
-            --target-dir $metadata.target_directory --locked
-          if ($LASTEXITCODE -ne 0) {
-            throw "The VST3 test fixture library failed to build."
+          foreach ($manifest in @(
+            "Cargo.toml",
+            "vendor/rustel-vst3-host/Cargo.toml"
+          )) {
+            $metadataJson = cargo metadata --manifest-path $manifest `
+              --format-version 1 --locked
+            if ($LASTEXITCODE -ne 0) {
+              throw "Cargo metadata failed for $manifest."
+            }
+            $metadata = $metadataJson | ConvertFrom-Json
+            $fixture = $metadata.packages |
+              Where-Object { $_.name -eq "rustel-vst3-fixture" } |
+              Select-Object -First 1
+            if (!$fixture) {
+              throw "Cargo metadata for $manifest did not include rustel-vst3-fixture."
+            }
+            cargo build --manifest-path $fixture.manifest_path `
+              --target-dir $metadata.target_directory --locked
+            if ($LASTEXITCODE -ne 0) {
+              throw "The VST3 test fixture build failed for $manifest."
+            }
           }
       - name: Run focused checks
         run: cargo test --workspace --locked -- --test-threads=1
