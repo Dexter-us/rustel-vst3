@@ -20,11 +20,11 @@ The source passes `cargo check --workspace --locked` on Linux with Rust 1.98.1. 
 - Accept DAW MIDI note-on/off and velocity input; MIDI notes use the first basic oscillator sound in the active score.
 - Capture note-on/off and velocity from hosted VST3 MIDI generators/processors and route phrase-rendered output to Rustel synths, samples, wavetables, KabelSalat graphs, Csound instruments, or hosted VSTi plugins.
 - Open a free-running MIDI VST3 generator in the separate `RustelMidiHost.exe` companion window and stream its notes live to Rustel synths, scanned VSTi instruments, or Csound instruments in Patch.
-- Play stereo audio following DAW play/stop, tempo, song position, and loop jumps.
+- Free-run stereo audio by default while enabled; turn on **Follow DAW** to sync playback with the host transport, position, and loop jumps.
 - Select **1–64 phrase cycles** and **1–16 quarter-note beats per cycle**. Defaults: 16 cycles, four beats per cycle.
 - Save the draft, last accepted score, phrase settings, gain, transport options, and window state inside the DAW project.
 - Keep the last accepted phrase when an edit fails.
-- Turn off **Follow DAW** for a free-running preview, if the DAW continues processing audio while stopped.
+- Playback free-runs by default while **Enabled**. The host must still process audio; turn on **Follow DAW** if you want playback to wait for and follow its transport.
 - Opt in to **Allow native Csound** to use Rustel's `.csound()`, `.csoundm()`, inline `loadCSound`, and trusted `.orc` files.
 - Choose a **Csound triangle**, FM, or drum example in the editor's Examples list.
 
@@ -49,7 +49,7 @@ Free-running MIDI streaming is a separate mode: leave the MIDI Source input unco
 
 Live Csound routes carry note-on, note-off, velocity, and channel. Custom ORC instruments receive the MIDI note number in `p4`, velocity in `p5` (0–127), and channel in `p6` (1–16); the built-in Rustel Csound presets receive frequency in `p4` and velocity-scaled level in `p5`. Rustel tracks up to 64 simultaneous voices and releases the matching Csound voice on note-off. MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Live Csound has a 1,024-frame preparation lead (about 21 ms at 48 kHz); use release-aware envelopes in custom ORCs for smooth note tails.
 
-Notes and gates follow DAW tempo without pitch shifting. Tempo-dependent effect settings are re-prepared in the background, so those settings can briefly lag a tempo change. DAW transport overrides score `setcps`/`setcpm`. Seeking and loop jumps reset sounding voices; sustained notes that began before the new position are not reconstructed.
+Playback uses the host tempo when available, or 120 BPM otherwise. **Follow DAW** is off by default, so audio runs while Rustel is enabled even when the host transport is stopped. Turn it on to sync playback and position. Tempo-dependent effect settings are re-prepared in the background, so those settings can briefly lag a tempo change. With **Follow DAW** on, the DAW transport overrides score `setcps`/`setcpm`; seeks and loop jumps reset sounding voices, and sustained notes from before the new position are not reconstructed.
 
 ## Get a Windows development build
 
@@ -83,9 +83,9 @@ From the repository root:
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo test --workspace --locked -- --test-threads=1
-cargo build --package rustel-vst3@0.1.25 --release --locked
-Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.25.dll' -Force
-cargo xtask bundle rustel-vst3@0.1.25 --release --locked
+cargo build --package rustel-vst3@0.1.26 --release --locked
+Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.26.dll' -Force
+cargo xtask bundle rustel-vst3@0.1.26 --release --locked
 git clone https://github.com/tzfm/rustel.git rustel-cli-source
 git -C rustel-cli-source checkout $(Get-Content rustel-cli-revision.txt)
 git -C rustel-cli-source apply ..\scripts\windows-cli-pulseaudio.patch
@@ -108,7 +108,7 @@ stack(
 )
 ```
 
-Start DAW playback after the status says **Ready**. Loading a preset only replaces the draft; press **Evaluate** to apply it. Output gain starts at −6 dB. This is not a brick-wall limiter: keep listening volume low while trying scores.
+After the status says **Ready**, press **Evaluate** to apply the score; playback starts automatically while **Enabled** is on. Turn on **Follow DAW** if you want it to wait for host playback. Loading a preset only replaces the draft. Output gain starts at −6 dB. This is not a brick-wall limiter: keep listening volume low while trying scores.
 
 ## VST3 instruments and effects
 
@@ -130,7 +130,7 @@ Add an effect by chaining `.vst("Effect Name")` after the sound or instrument. E
 
 `vsti()` sends each score note's pitch, velocity, and duration to a VST3 instrument. `vst()` processes the resulting sound through a VST3 audio effect. VST2 plugins are not supported. Hosted plugin phrases are rendered off the audio callback and then repeat with the selected phrase length; plugin changes take effect after **Evaluate** finishes. The scan runs in the bundled helper process, but actual plugin rendering happens inside the DAW process. Only use plugins you trust; a faulty plugin can still crash or hang the DAW during rendering.
 
-The editor header shows the plugin version, such as **v0.1.25**. Use that label to distinguish this build from older downloads.
+The editor header shows the plugin version, such as **v0.1.26**. Use that label to distinguish this build from older downloads.
 
 ## Visual patch editor
 

@@ -258,7 +258,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         mark_dirty(setter, &params);
                     }
                     if !params.follow_host.value() {
-                        ui.small("Free-run preview. Your DAW must still process audio.");
+                        ui.small("Free-run playback. Your DAW must still process audio.");
                     }
                     ui.separator();
                     ui.label("Output");

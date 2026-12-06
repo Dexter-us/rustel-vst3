@@ -64,7 +64,7 @@ impl Default for RustelParams {
             .with_value_to_string(formatters::v2s_f32_gain_to_db(1))
             .with_string_to_value(formatters::s2v_f32_gain_to_db()),
             enabled: BoolParam::new("Enabled", true),
-            follow_host: BoolParam::new("Follow DAW", true),
+            follow_host: BoolParam::new("Follow DAW", false),
             allow_csound: BoolParam::new("Allow native Csound", false),
             cycles: IntParam::new("Phrase cycles", 16, IntRange::Linear { min: 1, max: 64 }),
             beats_per_cycle: IntParam::new(

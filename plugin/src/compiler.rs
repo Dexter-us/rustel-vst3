@@ -1965,6 +1965,11 @@ mod tests {
     }
 
     #[test]
+    fn playback_free_runs_by_default() {
+        assert!(!crate::params::RustelParams::default().follow_host.value());
+    }
+
+    #[test]
     fn csound_midi_target_requires_the_csound_opt_in() {
         let cancelled = AtomicBool::new(false);
         let error = match compile(

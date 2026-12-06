@@ -192,7 +192,7 @@
     <div class="badges" aria-label="Product details">
       <span class="badge">Windows x64</span>
       <span class="badge">VST3 instrument</span>
-      <span class="badge">Version 0.1.25</span>
+      <span class="badge">Version 0.1.26</span>
       <span class="badge">Manufacturer: Dexter U.S.</span>
       <span class="badge">Csound 6.18.1 bundled</span>
     </div>
@@ -227,7 +227,7 @@
           <li>Download <strong>Rustel-Windows-x64-Portable.zip</strong> from a successful Windows build and extract the entire ZIP to a folder you want to keep.</li>
           <li>Keep <code>Rustel.vst3</code>, <code>RustelVstWorker.exe</code>, <code>RustelMidiHost.exe</code>, and <code>CsoundRuntime</code> in the same extracted folder. The ZIP also includes <code>rustel.exe</code> and licenses.</li>
           <li>Add the extracted folder to VSTHost’s plugin scan paths, rescan, then load <strong>Rustel</strong> as an instrument.</li>
-          <li>Start DAW playback. Wait for the editor status to say <strong>Ready</strong>, then press <strong>Evaluate</strong> to apply the score.</li>
+          <li>Wait for the editor status to say <strong>Ready</strong>, then press <strong>Evaluate</strong> to apply the score. Playback free-runs by default; turn on <strong>Follow DAW</strong> if you want it to wait for host playback.</li>
         </ol>
         <div class="callout">
           <p><strong>Installer option:</strong> The full build artifact also includes <code>install-windows.ps1</code>. It installs the plugin, VST3 helpers, and Csound for the current Windows user. Review the script before running it, and restart the DAW afterward.</p>
@@ -241,7 +241,7 @@
           <li><strong>Evaluate</strong> or press <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to compile and apply the current score.</li>
           <li>Loading an example or editing text changes the draft; it does not replace the sound until you evaluate it.</li>
           <li>If an edit has an error, Rustel keeps the last accepted phrase playing.</li>
-          <li>By default, playback follows the DAW transport, tempo, position, and loop jumps. Turn off <strong>Follow DAW</strong> for a free-running preview when the host continues processing audio while stopped.</li>
+          <li>Playback free-runs by default while Rustel is enabled. Turn on <strong>Follow DAW</strong> to sync playback and position with the DAW transport. The host must still process audio.</li>
           <li>Output gain starts at −6 dB. It is not a brick-wall limiter; keep monitoring volume low while testing new scores.</li>
         </ul>
         <p>The phrase length controls how many cycles Rustel prepares before repeating them. Choose a cycle count that fits your pattern: a three-part progression such as <code>&lt;c e g&gt;</code> needs a phrase length divisible by three to repeat at the same point in the progression. Ordinary hosted VST3 chains repeat prepared notes through live plugins; their sound can change as you adjust the plugins. Csound scores and captured-MIDI phrase routes still repeat pre-rendered audio until you evaluate again.</p>
