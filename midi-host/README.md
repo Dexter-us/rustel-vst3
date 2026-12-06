@@ -51,7 +51,8 @@ note-on event was captured.
 For live Rustel streaming, set `stream_host` to `127.0.0.1`, provide the
 Rustel-assigned `stream_port` and `stream_token`, set `duration_seconds` to
 `0`, and omit the output MIDI file. The plugin editor opens as the visible
-window and streaming begins automatically; closing that editor stops it. The
+window and streaming begins automatically; closing the window minimizes it
+without stopping the stream. Stop the helper from Rustel to end streaming. The
 helper sends note events and heartbeat packets while its audio callback runs.
 Rustel returns an authenticated playback-state message, which the helper
 provides to the hosted VST3 as its playhead's playing flag. The existing

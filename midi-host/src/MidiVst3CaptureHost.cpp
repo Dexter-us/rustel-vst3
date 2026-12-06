@@ -200,6 +200,11 @@ public:
         finish(false, "Capture cancelled.");
     }
 
+    bool isStreaming() const
+    {
+        return config.streamPort > 0;
+    }
+
     void prepareToPlay(int samplesPerBlockExpected,
                        double newSampleRate) override
     {
@@ -375,7 +380,7 @@ private:
         startButton.setEnabled(false);
         statusLabel.setText(
             config.streamPort > 0
-                ? "Streaming MIDI to Rustel. Close this plugin editor to stop."
+                ? "Streaming MIDI to Rustel. Closing this window minimizes it; use Stop MIDI in Rustel to stop."
                 : "Capturing MIDI output. The plugin editor remains available.",
             dontSendNotification
         );
@@ -696,7 +701,9 @@ public:
                CaptureConfig config,
                std::function<void(bool, const String&)> completion)
         : DocumentWindow(
-              title,
+              config.streamPort > 0
+                  ? title + " — MIDI streaming (close to minimize)"
+                  : title,
               Desktop::getInstance().getDefaultLookAndFeel()
                   .findColour(ResizableWindow::backgroundColourId),
               DocumentWindow::allButtons
@@ -714,6 +721,13 @@ public:
 
     void closeButtonPressed() override
     {
+        if (auto* component =
+                dynamic_cast<CaptureComponent*>(getContentComponent());
+            component != nullptr && component->isStreaming())
+        {
+            setMinimised(true);
+            return;
+        }
         if (auto* component =
                 dynamic_cast<CaptureComponent*>(getContentComponent()))
             component->cancel();

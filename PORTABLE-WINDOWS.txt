@@ -45,8 +45,9 @@ For a free-running MIDI VST3 generator, add its MIDI Source node in Patch and
 leave its MIDI input unconnected. Connect it to a Rustel synth, scanned VSTi,
 or Csound instrument, generate the Patch, and press Evaluate. Then use
 **Open MIDI VST editor** on the source node. The plugin's own editor opens in a
-separate window and MIDI streaming starts automatically. Close the editor
-window to stop streaming. For a Csound target, enable "Allow native Csound" and
+separate window and MIDI streaming starts automatically. Closing the window
+minimizes it and streaming continues; restore it from the taskbar or use
+**Stop MIDI** in Rustel's right panel. For a Csound target, enable "Allow native Csound" and
 load the matching ORC in the Csound block. To split one MIDI source across the
 drum kit, load Scores/live-midi-drum-kit.strudel or add three Csound blocks in
 Patch and assign channel 1 to kick, channel 2 to snare, and channel 3 to

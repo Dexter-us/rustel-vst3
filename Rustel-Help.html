@@ -192,7 +192,7 @@
     <div class="badges" aria-label="Product details">
       <span class="badge">Windows x64</span>
       <span class="badge">VST3 instrument</span>
-      <span class="badge">Version 0.1.28</span>
+      <span class="badge">Version 0.1.29</span>
       <span class="badge">Manufacturer: Dexter U.S.</span>
       <span class="badge">Csound 6.18.1 bundled</span>
     </div>
@@ -323,7 +323,7 @@ note("c4 ~ e4").vsti("MIDI generator")</code></pre>
           <li>Add a MIDI VST3 source and leave its MIDI input unconnected. Connect it to a Rustel synth, scanned VSTi instrument, or Csound instrument.</li>
           <li>Click <strong>Generate Code</strong>, review the generated score, then press <strong>Evaluate</strong>.</li>
           <li>On the MIDI source block, click <strong>Open MIDI VST editor</strong>. Rustel opens the plugin's own editor in a separate window, not a helper control panel.</li>
-          <li>Adjust the plugin in its editor. MIDI streaming starts automatically when the editor opens; its note-on, note-off, and velocity events play the connected instrument. Close the editor window to stop.</li>
+          <li>Adjust the plugin in its editor. MIDI streaming starts automatically when the editor opens; its note-on, note-off, and velocity events play the connected instrument. Closing the window minimizes it and streaming continues. Restore it from the taskbar, or use <strong>Stop MIDI</strong> in Rustel's right panel to stop.</li>
         </ol>
         <p>Free-running MIDI supports Rustel synths, scanned VSTi instruments, and Csound instruments. For Csound, choose <strong>Load ORC from disk…</strong> on the instrument block and enable <strong>Allow native Csound</strong>. Generate Code selects the sole instrument in a one-instrument ORC when the target is still the default; otherwise enter the declared name. Custom ORCs receive MIDI pitch in <code>p4</code>, velocity (0–127) in <code>p5</code>, and channel (1–16) in <code>p6</code>; the built-in Csound presets receive frequency and velocity-scaled level. Up to 64 voices are tracked. MIDI CC, pitch bend, aftertouch, and SysEx are not routed. Csound uses a 1,024-frame preparation lead (about 21 ms at 48 kHz). The companion MIDI source has its own clock and does not follow the DAW's transport or tempo.</p>
         <p>One free-running MIDI VST can also drive several Csound instruments by channel. Use the <strong>Live MIDI Drum Kit</strong> example or load <code>Scores/live-midi-drum-kit.strudel</code>. It sends channel 1 to kick, 2 to snare, and 3 to closed hi-hat. The MIDI VST must emit notes on those channels; unmapped channels are ignored. In Patch, connect one MIDI source to each Csound block, select a different <strong>Live MIDI channel</strong> on each, load the ORCs, generate the code, and evaluate.</p>

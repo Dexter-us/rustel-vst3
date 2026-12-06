@@ -250,6 +250,19 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                     });
                     toggle(ui, setter, &params.allow_csound, "Allow native Csound");
                     ui.small("Trusted orchestra code can access files and run processes. Only enable scores you trust.");
+                     ui.separator();
+                     ui.heading("Live MIDI source");
+                     if shared.live_midi_host_running() {
+                         if ui.button("Stop MIDI").clicked() {
+                             file_ui.patch_message = match shared.stop_live_midi_host() {
+                                 Ok(()) => "MIDI streaming stopped.".into(),
+                                 Err(error) => error,
+                             };
+                         }
+                         ui.small("Closing its window minimizes it; streaming continues. Restore it from the taskbar.");
+                     } else {
+                         ui.small("Open a MIDI source from Patch or the plugin list to start streaming.");
+                     }
                     ui.label("Trusted .orc folder (optional)");
                     let mut orchestra_root = params.csound_orchestra_root.lock().clone();
                     if ui
@@ -1476,6 +1489,9 @@ fn draw_patch_node_fields(
             }
             ui.small(
                 "The MIDI editor opens independently; routing needs an active matching Patch.",
+            );
+            ui.small(
+                "Closing its window keeps streaming; use Stop MIDI in the right panel to stop.",
             );
             if ui
                 .button("Open MIDI")

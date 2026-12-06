@@ -289,7 +289,12 @@ impl Shared {
         let mut running = self.midi_host_child.lock();
         if let Some(child) = running.as_mut() {
             match child.try_wait() {
-                Ok(None) => return Err("The MIDI VST editor is already open.".into()),
+                Ok(None) => {
+                    return Err(
+                        "The MIDI source is still streaming. Restore its minimized window from the taskbar, or stop it in Rustel before opening another source."
+                            .into(),
+                    );
+                }
                 Ok(Some(_)) => {
                     running.take();
                     self.set_midi_host_plugin(None);
@@ -311,6 +316,48 @@ impl Shared {
         *self.midi_host_started.lock() = Some(Instant::now());
         self.set_midi_host_plugin(Some(plugin.name.clone()));
         *running = Some(child);
+        Ok(())
+    }
+
+    pub fn live_midi_host_running(&self) -> bool {
+        let mut running = self.midi_host_child.lock();
+        let Some(child) = running.as_mut() else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(None) | Err(_) => true,
+            Ok(Some(_)) => {
+                running.take();
+                drop(running);
+                self.set_midi_host_plugin(None);
+                self.cleanup_midi_host_files();
+                false
+            }
+        }
+    }
+
+    pub fn stop_live_midi_host(&self) -> Result<(), String> {
+        let mut running = self.midi_host_child.lock();
+        if let Some(child) = running.as_mut() {
+            match child.try_wait() {
+                Ok(None) => {
+                    child
+                        .kill()
+                        .map_err(|error| format!("Could not stop the MIDI VST host: {error}"))?;
+                    child.wait().map_err(|error| {
+                        format!("Could not finish stopping the MIDI VST host: {error}")
+                    })?;
+                }
+                Ok(Some(_)) => {}
+                Err(error) => {
+                    return Err(format!("Could not check the MIDI VST host: {error}"));
+                }
+            }
+            running.take();
+        }
+        drop(running);
+        self.set_midi_host_plugin(None);
+        self.cleanup_midi_host_files();
         Ok(())
     }
 
@@ -591,6 +638,16 @@ mod live_midi_route_tests {
         ));
         assert!(!live_midi_source_matches(Some("Logo MIDI"), None));
         assert!(!live_midi_source_matches(None, Some("Logo MIDI")));
+    }
+
+    #[test]
+    fn stopping_without_a_running_midi_host_is_safe() {
+        let shared = Shared::new();
+        assert!(!shared.live_midi_host_running());
+        shared
+            .stop_live_midi_host()
+            .expect("stopping an absent MIDI host is harmless");
+        assert!(!shared.live_midi_host_running());
     }
 
     #[test]
