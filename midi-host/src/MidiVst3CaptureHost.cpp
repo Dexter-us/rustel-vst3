@@ -115,6 +115,25 @@ struct CapturedMidiMessage
     MidiMessage message;
 };
 
+class MidiHostPlayHead final : public AudioPlayHead
+{
+public:
+    void setPlaying(bool newPlaying) noexcept
+    {
+        playing.store(newPlaying, std::memory_order_release);
+    }
+
+    Optional<AudioPlayHead::PositionInfo> getPosition() const override
+    {
+        AudioPlayHead::PositionInfo position;
+        position.setIsPlaying(playing.load(std::memory_order_acquire));
+        return position;
+    }
+
+private:
+    std::atomic<bool> playing { false };
+};
+
 class CaptureComponent final : public AudioAppComponent,
                                private Timer
 {
@@ -127,7 +146,13 @@ public:
           cancelButton(config.streamPort > 0 ? "Close" : "Cancel")
     {
         if (config.streamPort > 0)
+        {
             parseStreamToken();
+            if (!streamSocket.bindToPort(0, "127.0.0.1"))
+                throw std::runtime_error(
+                    "Could not open the MIDI host's local transport channel."
+                );
+        }
         loadInputMidi();
         loadPlugin();
 
@@ -329,6 +354,7 @@ private:
                 "This VST3 does not declare MIDI output."
             );
 
+        plugin->setPlayHead(&playHead);
         pluginEditor = plugin->createEditorIfNeeded();
         if (pluginEditor == nullptr)
             throw std::runtime_error(
@@ -375,6 +401,45 @@ private:
             if (high < 0 || low < 0)
                 throw std::runtime_error("The MIDI stream token is invalid.");
             streamTokenBytes[index] = static_cast<std::uint8_t>((high << 4) | low);
+        }
+    }
+
+    void receiveTransportState()
+    {
+        if (config.streamPort <= 0)
+            return;
+
+        std::array<std::uint8_t, 25> packet {};
+        for (;;)
+        {
+            const auto bytesRead = streamSocket.read(
+                packet.data(),
+                static_cast<int>(packet.size()),
+                false
+            );
+            if (bytesRead <= 0)
+                return;
+            if (bytesRead != static_cast<int>(packet.size())
+                || !std::equal(packet.begin(), packet.begin() + 4, "RSP1")
+                || !std::equal(
+                    streamTokenBytes.begin(),
+                    streamTokenBytes.end(),
+                    packet.begin() + 4
+                )
+                || packet[24] > 1)
+                continue;
+
+            const auto revision = static_cast<std::uint32_t>(packet[20])
+                | (static_cast<std::uint32_t>(packet[21]) << 8)
+                | (static_cast<std::uint32_t>(packet[22]) << 16)
+                | (static_cast<std::uint32_t>(packet[23]) << 24);
+            if (hasTransportRevision
+                && static_cast<std::int32_t>(revision - lastTransportRevision) < 0)
+                continue;
+
+            hasTransportRevision = true;
+            lastTransportRevision = revision;
+            playHead.setPlaying(packet[24] == 1);
         }
     }
 
@@ -485,6 +550,7 @@ private:
 
     void timerCallback() override
     {
+        receiveTransportState();
         if (!capturing.load() || config.durationSeconds == 0)
             return;
 
@@ -600,6 +666,7 @@ private:
     CaptureConfig config;
     std::function<void(bool, const String&)> completionCallback;
     AudioPluginFormatManager formatManager;
+    MidiHostPlayHead playHead;
     std::unique_ptr<AudioPluginInstance> plugin;
     AudioProcessorEditor* pluginEditor = nullptr;
     std::vector<TimedMidiMessage> inputEvents;
@@ -608,6 +675,8 @@ private:
     DatagramSocket streamSocket;
     std::array<std::uint8_t, 16> streamTokenBytes {};
     std::atomic<std::uint32_t> streamSequence { 0 };
+    bool hasTransportRevision = false;
+    std::uint32_t lastTransportRevision = 0;
     std::atomic<int64> audioSampleCounter { 0 };
     std::atomic<int64> captureStartSample { 0 };
     std::atomic<int> inputEventCursor { 0 };

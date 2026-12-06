@@ -53,5 +53,9 @@ Rustel-assigned `stream_port` and `stream_token`, set `duration_seconds` to
 `0`, and omit the output MIDI file. The plugin editor opens as the visible
 window and streaming begins automatically; closing that editor stops it. The
 helper sends note events and heartbeat packets while its audio callback runs.
-The separate helper host does not follow the DAW's transport or tempo and does
-not isolate plugin crashes.
+Rustel returns an authenticated playback-state message, which the helper
+provides to the hosted VST3 as its playhead's playing flag. The existing
+**Follow DAW** setting controls this: enabled follows DAW Play/Stop; disabled
+free-runs while the matching Patch is active. The helper still uses its own
+clock and does not synchronize DAW tempo or beat position, and it does not
+isolate plugin crashes.

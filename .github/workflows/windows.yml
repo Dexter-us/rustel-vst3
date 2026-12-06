@@ -63,16 +63,16 @@ jobs:
       - name: Check hosted editor audio and Windows window lifecycle
         run: cargo test --manifest-path vendor/rustel-vst3-host/Cargo.toml --lib --tests --locked editor_ -- --test-threads=1
       - name: Build the uniquely selected plugin library
-        run: cargo build --package rustel-vst3@0.1.26 --release --locked
+        run: cargo build --package rustel-vst3@0.1.27 --release --locked
       - name: Prepare the NIH bundler library path
         shell: pwsh
         run: |
           Copy-Item target/release/rustel_vst3.dll `
-            'target/release/rustel_vst3@0.1.26.dll' -Force
+            'target/release/rustel_vst3@0.1.27.dll' -Force
       - name: Build the Windows x64 VST3 bundle
-        run: cargo xtask bundle rustel-vst3@0.1.26 --release --locked
+        run: cargo xtask bundle rustel-vst3@0.1.27 --release --locked
       - name: Build the VST3 scan helper
-        run: cargo build --package rustel-vst3@0.1.26 --bin rustel-vst-worker --release --locked
+        run: cargo build --package rustel-vst3@0.1.27 --bin rustel-vst-worker --release --locked
       - name: Configure the MIDI VST3 host helper
         run: cmake -S midi-host -B midi-host/build -A x64
       - name: Build the MIDI VST3 host helper
@@ -189,7 +189,7 @@ jobs:
             }
           }
       - name: Validate live Csound MIDI routing helpers
-        run: cargo test --package rustel-vst3@0.1.26 live_csound::tests::generated_channel_routed_midi_helpers_compile_with_csound_when_available -- --exact --nocapture
+        run: cargo test --package rustel-vst3@0.1.27 live_csound::tests::generated_channel_routed_midi_helpers_compile_with_csound_when_available -- --exact --nocapture
       - name: Assemble download
         shell: pwsh
         run: |

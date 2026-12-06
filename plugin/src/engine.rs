@@ -964,6 +964,9 @@ impl Engine {
             plan.live_midi_plugin.is_some()
                 && self.shared.live_midi_route_matches.load(Ordering::Acquire)
         });
+        if let Some(bridge) = &self.shared.live_midi {
+            bridge.set_transport_playing(playing && live_midi_enabled);
+        }
         let live_vsti_enabled = self
             .plan
             .as_ref()

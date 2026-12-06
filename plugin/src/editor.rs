@@ -243,6 +243,11 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                     ui.heading("Transport");
                     toggle(ui, setter, &params.enabled, "Enabled");
                     toggle(ui, setter, &params.follow_host, "Follow DAW");
+                    ui.small(if params.follow_host.value() {
+                        "Hosted MIDI VSTs follow DAW Play/Stop."
+                    } else {
+                        "Hosted MIDI VSTs free-run while their matching Patch is active."
+                    });
                     toggle(ui, setter, &params.allow_csound, "Allow native Csound");
                     ui.small("Trusted orchestra code can access files and run processes. Only enable scores you trust.");
                     ui.label("Trusted .orc folder (optional)");
@@ -258,7 +263,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         mark_dirty(setter, &params);
                     }
                     if !params.follow_host.value() {
-                        ui.small("Free-run playback. Your DAW must still process audio.");
+                        ui.small("Rustel free-runs. Your DAW must still process audio.");
                     }
                     ui.separator();
                     ui.label("Output");
