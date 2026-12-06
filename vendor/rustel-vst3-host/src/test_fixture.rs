@@ -11,6 +11,9 @@ pub fn install(root: &std::path::Path) {
         let mut search = vec![folder.to_path_buf()];
         let mut ancestor = folder;
         while let Some(parent) = ancestor.parent() {
+            if !search.contains(&parent.to_path_buf()) {
+                search.push(parent.to_path_buf());
+            }
             let deps = parent.join("deps");
             if deps.is_dir() && !search.contains(&deps) {
                 search.push(deps);
@@ -25,7 +28,8 @@ pub fn install(root: &std::path::Path) {
             .find(|entry| {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
-                name.starts_with(&format!("{prefix}-")) && name.ends_with(suffix)
+                (name == format!("{prefix}{suffix}") || name.starts_with(&format!("{prefix}-")))
+                    && name.ends_with(suffix)
             })
             .expect("Cargo must build the fixture cdylib dependency");
         std::fs::copy(compiled.path(), expected).expect("fixture library beside test");
