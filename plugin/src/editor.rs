@@ -768,6 +768,7 @@ struct PatchNodeActions {
     input_clicked: bool,
     output_clicked: bool,
     remove_clicked: bool,
+    activate_block: bool,
     input_port: Option<egui::Pos2>,
     output_port: Option<egui::Pos2>,
 }
@@ -863,7 +864,7 @@ fn draw_patch_editor(
         if ui
             .button(RichText::new("Generate Code").strong())
             .on_hover_text(
-                "Validate the patch, use the only instrument declared by a selected ORC when the Csound target is still at its default, and replace the score editor with generated Rustel code.",
+                "Validate the patch, match each Csound target to its selected ORC when possible, and replace the score editor with generated Rustel code.",
             )
             .clicked()
         {
@@ -873,6 +874,7 @@ fn draw_patch_editor(
                 .auto_select_unique_csound_orc_instruments(&orchestra_root)
             {
                 Ok(auto_selected) => {
+                    changed |= !auto_selected.is_empty();
                     match file_ui
                         .patch_graph
                         .generate_code_with_orchestra_root(&orchestra_root)
@@ -960,7 +962,7 @@ fn draw_patch_editor(
     }
 
     ui.horizontal_wrapped(|ui| {
-        ui.small("Right-click to add blocks. Click output, then matching input to connect. Drag anywhere on a title bar to move; click ▾ to collapse. Hold Space and drag the background to pan.");
+        ui.small("Right-click to add blocks. Click output, then matching input to connect. Drag a title bar to move; double-click a Csound or plugin block to load/open it. Click ▾ to collapse. Hold Space and drag the background to pan.");
         ui.label(RichText::new("MIDI").color(port_color(PortKind::Midi)));
         ui.label(RichText::new("Audio").color(port_color(PortKind::Audio)));
         if file_ui.patch_wire_from.is_some() && ui.small_button("Cancel cable").clicked() {
@@ -1210,9 +1212,39 @@ fn draw_patch_editor(
                                     )
                                     .sense(egui::Sense::click_and_drag()),
                                 )
-                                .on_hover_text("Drag anywhere across the title bar to move the block");
+                                .on_hover_text(match &node.kind {
+                                    PatchNodeKind::Instrument {
+                                        instrument: InstrumentKind::Csound,
+                                        ..
+                                    } => {
+                                        "Drag to move. Double-click to choose a Csound ORC file."
+                                    }
+                                    PatchNodeKind::Instrument {
+                                        instrument: InstrumentKind::Vsti,
+                                        ..
+                                    }
+                                    | PatchNodeKind::VstEffect { .. } => {
+                                        "Drag to move. Double-click to open the VST3 editor or preview."
+                                    }
+                                    PatchNodeKind::MidiVst { .. } => {
+                                        "Drag to move. Double-click to open the MIDI VST editor."
+                                    }
+                                    _ => "Drag anywhere across the title bar to move the block.",
+                                });
                             if drag.dragged() {
                                 node_drag_delta = drag.drag_delta();
+                            }
+                            if drag.double_clicked()
+                                && matches!(
+                                    &node.kind,
+                                    PatchNodeKind::Instrument {
+                                        instrument: InstrumentKind::Csound | InstrumentKind::Vsti,
+                                        ..
+                                    } | PatchNodeKind::VstEffect { .. }
+                                        | PatchNodeKind::MidiVst { .. }
+                                )
+                            {
+                                actions.activate_block = true;
                             }
                             if ui.small_button("×").on_hover_text("Remove node").clicked() {
                                 actions.remove_clicked = true;
@@ -1301,6 +1333,30 @@ fn draw_patch_editor(
         let node_title = node.kind.title();
         let node_output_kind = node.kind.output_kind();
         port_positions.insert(id, (actions.input_port, actions.output_port));
+        if actions.activate_block {
+            match &node.kind {
+                PatchNodeKind::Instrument {
+                    instrument: InstrumentKind::Csound,
+                    ..
+                } => {
+                    start_orc_picker(&mut file_ui.folder_picker, id, params);
+                    file_ui.patch_message =
+                        "Choose a Csound ORC file for this instrument block.".into();
+                }
+                PatchNodeKind::Instrument {
+                    instrument: InstrumentKind::Vsti,
+                    value,
+                    ..
+                }
+                | PatchNodeKind::VstEffect { plugin: value, .. } => {
+                    open_patch_vst_editor(value, shared, &mut file_ui.patch_message);
+                }
+                PatchNodeKind::MidiVst { plugin, .. } => {
+                    open_patch_midi_editor(plugin, shared, &mut file_ui.patch_message);
+                }
+                _ => {}
+            }
+        }
         if actions.changed {
             changed = true;
             let dropped = file_ui.patch_graph.reconcile_connections();
@@ -1426,25 +1482,7 @@ fn draw_patch_node_fields(
                 .on_hover_text("Open the MIDI VST editor without wiring the Patch first.")
                 .clicked()
             {
-                let entry = shared
-                    .vst_plugins
-                    .lock()
-                    .iter()
-                    .find(|entry| entry.name == *plugin && is_active_midi_source(entry))
-                    .cloned();
-                match entry {
-                    Some(entry) => match shared.open_live_midi_editor(&entry) {
-                        Ok(()) => {
-                            *patch_message =
-                                "Starting the MIDI VST editor window; Rustel will report when it is ready.".into();
-                        }
-                        Err(error) => *patch_message = error,
-                    },
-                    None => {
-                        *patch_message =
-                            "Mark this scanned plugin as a MIDI source, then rescan.".into();
-                    }
-                }
+                open_patch_midi_editor(plugin, shared, patch_message);
             }
             changed |= draw_plugin_picker(ui, plugin, id, shared, PluginPickerFilter::MidiSource);
         }
@@ -1522,7 +1560,9 @@ fn draw_patch_node_fields(
                             "Choose a different channel on each Csound block to split one MIDI source.",
                         );
                     }
-                    ui.small("Pick an ORC from disk, then enter its instrument name.");
+                    ui.small(
+                        "Load an ORC. A single-instrument file updates the target automatically; for multiple instruments, enter the one to use.",
+                    );
                     ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("Load ORC…")
@@ -1679,6 +1719,66 @@ fn draw_vst_editor_buttons(ui: &mut egui::Ui, plugin: &str, shared: &Shared, mes
                 .on_hover_text("Select a scanned VST3 to open its preview.");
         }
     });
+}
+
+fn open_patch_vst_editor(plugin: &str, shared: &Shared, message: &mut String) {
+    let editors = shared
+        .vst_editors
+        .lock()
+        .iter()
+        .filter(|editor| editor.name.eq_ignore_ascii_case(plugin.trim()))
+        .cloned()
+        .collect::<Vec<_>>();
+    match editors.as_slice() {
+        [editor] => {
+            shared.open_vst_plugin_editor(editor);
+            *message = "Opening this VST3's editor…".into();
+        }
+        [] => {
+            let entry = shared
+                .vst_plugins
+                .lock()
+                .iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(plugin.trim()))
+                .cloned();
+            if let Some(entry) = entry {
+                shared.request_vst_preview(&entry);
+                *message =
+                    "Opening a separate VST3 preview copy; it does not change Patch playback."
+                        .into();
+            } else {
+                *message = "Choose a scanned VST3 before opening its editor.".into();
+            }
+        }
+        _ => {
+            *message =
+                "This plugin has multiple active instances. Use Open editor… to choose one.".into();
+        }
+    }
+}
+
+fn open_patch_midi_editor(plugin: &str, shared: &Shared, message: &mut String) {
+    let entry = shared
+        .vst_plugins
+        .lock()
+        .iter()
+        .find(|entry| {
+            entry.name.eq_ignore_ascii_case(plugin.trim()) && is_active_midi_source(entry)
+        })
+        .cloned();
+    match entry {
+        Some(entry) => match shared.open_live_midi_editor(&entry) {
+            Ok(()) => {
+                *message =
+                    "Starting the MIDI VST editor window; Rustel will report when it is ready."
+                        .into();
+            }
+            Err(error) => *message = error,
+        },
+        None => {
+            *message = "Mark this scanned plugin as a MIDI source, then rescan.".into();
+        }
+    }
 }
 
 fn draw_plugin_picker(
@@ -3477,6 +3577,14 @@ fn attach_orc_file(
         } => *orc_file = Some(stored_path),
         _ => return Err("The selected block is no longer a Csound instrument.".into()),
     }
+    let target_status =
+        match graph.auto_select_unique_csound_orc_instruments(&trusted_root.to_string_lossy()) {
+            Ok(selected) if !selected.is_empty() => {
+                format!(" Target updated to {}.", selected.join(", "))
+            }
+            Ok(_) => " Generate Code adds its loadOrc call.".into(),
+            Err(error) => format!(" {error}"),
+        };
     let saved = graph.to_json()?;
     if update_root {
         *params.csound_orchestra_root.lock() = trusted_root.to_string_lossy().into_owned();
@@ -3485,7 +3593,7 @@ fn attach_orc_file(
     file_ui.patch_graph = graph;
     mark_dirty(setter, params);
     file_ui.patch_message = format!(
-        "Attached {} to the Csound block. Generate Code adds its loadOrc call.",
+        "Attached {} to the Csound block.{target_status}",
         selected.file_name().unwrap_or_default().to_string_lossy()
     );
     Ok(())

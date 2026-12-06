@@ -5,7 +5,8 @@ instr closed_hat
   iVelocity limit iRawVelocity, 0, 1
 
   kEnvelope madsr 0.001, 0.035, 0.0, 0.025
-  aNoise rand iVelocity * 0.32
+  ; Raised for a clearer hat while retaining velocity response and headroom.
+  aNoise rand iVelocity * 0.72
   aMetal butterbp aNoise, 8000, 5000
   aHat = aMetal * kEnvelope
   outs aHat, aHat

@@ -618,11 +618,7 @@ impl PatchGraph {
             else {
                 continue;
             };
-            let current = value.trim();
-            if !current.is_empty() && !current.eq_ignore_ascii_case("triangle") {
-                continue;
-            }
-
+            let current = value.trim().to_owned();
             let relative = local_orc_path(path, orchestra_root)?;
             let load = format!(
                 "await loadOrc({});",
@@ -630,16 +626,21 @@ impl PatchGraph {
             );
             let names =
                 crate::live_csound::instrument_names_from_loaded_orcs(&load, orchestra_root)?;
-            if names.len() == 1 && !names[0].eq_ignore_ascii_case(current) {
-                *value = names[0].clone();
-                selected.push(names[0].clone());
-            } else if names.len() > 1
-                && !names.iter().any(|name| name.eq_ignore_ascii_case(current))
-            {
-                return Err(format!(
-                    "The selected ORC declares multiple instruments ({}). Enter the instrument name in the Csound block before generating code.",
-                    names.join(", ")
-                ));
+            if names.iter().any(|name| name.eq_ignore_ascii_case(&current)) {
+                continue;
+            }
+            match names.as_slice() {
+                [name] => {
+                    *value = name.clone();
+                    selected.push(name.clone());
+                }
+                names if names.len() > 1 => {
+                    return Err(format!(
+                        "The selected ORC declares multiple instruments ({}). Enter one of those names in the Csound block before generating code.",
+                        names.join(", ")
+                    ));
+                }
+                _ => {}
             }
         }
         selected.sort_unstable();
@@ -1534,6 +1535,51 @@ mod tests {
         let code = graph
             .generate_code_with_orchestra_root(&scores.to_string_lossy())
             .expect("FM Bell patch generates");
+        assert!(code.contains("// MIDI target: csound \"fm_bell\""));
+        assert!(code.contains("await loadOrc(\"local:fm-bell.orc\");"));
+    }
+
+    #[test]
+    fn generate_code_replaces_a_stale_csound_target_with_the_selected_orc_instrument() {
+        let mut graph = PatchGraph::default();
+        graph.nodes.clear();
+        graph.connections.clear();
+        let source = graph
+            .add_node(
+                PatchNodeKind::MidiVst {
+                    plugin: "Logo MIDI".into(),
+                    is_effect: true,
+                },
+                [20.0, 24.0],
+            )
+            .expect("MIDI source");
+        let target = graph
+            .add_node(
+                PatchNodeKind::Instrument {
+                    instrument: InstrumentKind::Csound,
+                    value: "fm_bass".into(),
+                    orc_file: Some("fm-bell.orc".into()),
+                },
+                [220.0, 24.0],
+            )
+            .expect("Csound instrument");
+        let output = graph
+            .add_node(PatchNodeKind::Output, [420.0, 24.0])
+            .expect("output");
+        graph.connect(source, target).expect("MIDI to Csound");
+        graph.connect(target, output).expect("Csound to output");
+
+        let scores = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("Scores");
+        let selected = graph
+            .auto_select_unique_csound_orc_instruments(&scores.to_string_lossy())
+            .expect("the selected ORC has one instrument");
+        assert_eq!(selected, ["fm_bell"]);
+        let code = graph
+            .generate_code_with_orchestra_root(&scores.to_string_lossy())
+            .expect("Patch generates");
         assert!(code.contains("// MIDI target: csound \"fm_bell\""));
         assert!(code.contains("await loadOrc(\"local:fm-bell.orc\");"));
     }
