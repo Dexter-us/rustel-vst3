@@ -6,6 +6,64 @@ use std::{
 
 const MAX_SCORE_BYTES: u64 = 128 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScoreLanguage {
+    #[default]
+    Strudel,
+    Mondo,
+    Mini,
+}
+
+impl ScoreLanguage {
+    pub const ALL: [Self; 3] = [Self::Strudel, Self::Mondo, Self::Mini];
+
+    pub fn from_id(value: &str) -> Self {
+        match value {
+            "mondo" => Self::Mondo,
+            "mini" => Self::Mini,
+            _ => Self::Strudel,
+        }
+    }
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        match extension.as_str() {
+            "strudel" => Some(Self::Strudel),
+            "mondo" => Some(Self::Mondo),
+            "mini" => Some(Self::Mini),
+            _ => None,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Strudel => "strudel",
+            Self::Mondo => "mondo",
+            Self::Mini => "mini",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Strudel => "Strudel",
+            Self::Mondo => "Mondo",
+            Self::Mini => "Mini-notation",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        self.id()
+    }
+
+    pub fn runtime_language(self) -> rustel_runtime::Language {
+        match self {
+            Self::Strudel => rustel_runtime::Language::Strudel,
+            Self::Mondo => rustel_runtime::Language::Mondo,
+            Self::Mini => rustel_runtime::Language::Mini,
+        }
+    }
+}
+
 pub fn prepare_scores_directory() -> Result<PathBuf, String> {
     #[cfg(windows)]
     {
@@ -89,7 +147,16 @@ pub fn csound_file_path(directory: &Path, filename: &str) -> Result<PathBuf, Str
     Ok(directory.join(filename))
 }
 
+#[cfg(test)]
 pub fn score_file_path(directory: &Path, filename: &str) -> Result<PathBuf, String> {
+    score_file_path_for_language(directory, filename, ScoreLanguage::Strudel)
+}
+
+pub fn score_file_path_for_language(
+    directory: &Path,
+    filename: &str,
+    language: ScoreLanguage,
+) -> Result<PathBuf, String> {
     let filename = filename.trim();
     if filename.is_empty() {
         return Err("Enter a score filename.".into());
@@ -110,14 +177,24 @@ pub fn score_file_path(directory: &Path, filename: &str) -> Result<PathBuf, Stri
         .extension()
         .and_then(|extension| extension.to_str());
     let filename = match extension {
-        None => format!("{filename}.strudel"),
-        Some(extension)
-            if extension.eq_ignore_ascii_case("strudel")
-                || extension.eq_ignore_ascii_case("txt") =>
-        {
+        None => format!("{filename}.{}", language.extension()),
+        Some(extension) if extension.eq_ignore_ascii_case("txt") => filename.to_string(),
+        Some(extension) if extension.eq_ignore_ascii_case(language.extension()) => {
             filename.to_string()
         }
-        Some(_) => return Err("Use a .strudel or .txt filename.".into()),
+        Some(extension)
+            if ["strudel", "mondo", "mini"]
+                .iter()
+                .any(|supported| extension.eq_ignore_ascii_case(supported)) =>
+        {
+            return Err(format!(
+                "Select {} mode before saving a .{extension} file.",
+                ScoreLanguage::from_path(Path::new(&format!("score.{extension}")))
+                    .unwrap_or(ScoreLanguage::Strudel)
+                    .label()
+            ));
+        }
+        Some(_) => return Err("Use a .strudel, .mondo, .mini, or .txt filename.".into()),
     };
     Ok(directory.join(filename))
 }
@@ -126,7 +203,10 @@ fn is_supported_score(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("strudel") || extension.eq_ignore_ascii_case("txt")
+            extension.eq_ignore_ascii_case("strudel")
+                || extension.eq_ignore_ascii_case("mondo")
+                || extension.eq_ignore_ascii_case("mini")
+                || extension.eq_ignore_ascii_case("txt")
         })
 }
 
@@ -213,6 +293,32 @@ mod tests {
         assert!(score_file_path(&directory, "../outside").is_err());
         assert!(score_file_path(&directory, r"folder\outside").is_err());
         assert!(score_file_path(&directory, "score.exe").is_err());
+    }
+
+    #[test]
+    fn score_languages_choose_matching_extensions_and_recognize_saved_files() {
+        let directory = Path::new("portable").join("Scores");
+        assert_eq!(
+            score_file_path_for_language(&directory, "beat", ScoreLanguage::Mondo)
+                .expect("Mondo filename"),
+            directory.join("beat.mondo")
+        );
+        assert_eq!(
+            score_file_path_for_language(&directory, "beat", ScoreLanguage::Mini)
+                .expect("Mini filename"),
+            directory.join("beat.mini")
+        );
+        assert!(
+            score_file_path_for_language(&directory, "beat.strudel", ScoreLanguage::Mondo).is_err()
+        );
+        assert_eq!(
+            ScoreLanguage::from_path(Path::new("portable/beat.Mini")),
+            Some(ScoreLanguage::Mini)
+        );
+        assert_eq!(
+            ScoreLanguage::from_path(Path::new("portable/beat.txt")),
+            None
+        );
     }
 
     #[test]

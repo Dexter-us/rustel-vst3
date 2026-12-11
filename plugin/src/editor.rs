@@ -104,6 +104,7 @@ struct ScoreDialog {
     directory: std::path::PathBuf,
     files: Vec<std::path::PathBuf>,
     selected: Option<std::path::PathBuf>,
+    language: crate::score_files::ScoreLanguage,
     filename: String,
     confirm_overwrite: bool,
     error: Option<String>,
@@ -351,6 +352,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                     ui.small("The full directory opens in a searchable popup grouped by instrument/effect and VST3 category.");
                     ui.separator();
                     ui.label("Examples");
+                    ui.small("Examples and Patch code use Strudel; loading one selects Strudel mode.");
                     for (name, source) in [
                         ("Minor arpeggio", crate::params::DEFAULT_SCORE),
                         ("Soft pulse", r#"note("c3 ~ eb3 g3").s("triangle").lpf(1200).gain(0.3)"#),
@@ -394,7 +396,10 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                     ] {
                         if ui.button(name).clicked() {
                             *params.draft.lock() = source.into();
+                            *params.score_language.lock() = "strudel".into();
                             mark_dirty(setter, &params);
+                            file_ui.message =
+                                "Loaded a Strudel example. Press Evaluate to apply it.".into();
                         }
                     }
                     ui.add_space(12.0);
@@ -427,19 +432,50 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                 } else {
                 ui.horizontal(|ui| {
                     ui.heading("Score");
+                    let current_language = crate::score_files::ScoreLanguage::from_id(
+                        &params.score_language.lock(),
+                    );
+                    let mut selected_language = current_language;
+                    egui::ComboBox::from_id_salt("rustel-score-language")
+                        .selected_text(current_language.label())
+                        .show_ui(ui, |ui| {
+                            for language in crate::score_files::ScoreLanguage::ALL {
+                                ui.selectable_value(
+                                    &mut selected_language,
+                                    language,
+                                    language.label(),
+                                );
+                            }
+                        });
+                    if selected_language != current_language {
+                        *params.score_language.lock() = selected_language.id().to_owned();
+                        mark_dirty(setter, &params);
+                        file_ui.message = format!(
+                            "Selected {}. Press Evaluate to apply the current score in that language.",
+                            selected_language.label()
+                        );
+                    }
                     if ui
                         .button("Load…")
-                        .on_hover_text("Load a .strudel or .txt score")
+                        .on_hover_text("Load a .strudel, .mondo, .mini, or .txt score")
                         .clicked()
                     {
-                        start_score_dialog(file_ui, ScoreDialogMode::Load);
+                        start_score_dialog(
+                            file_ui,
+                            ScoreDialogMode::Load,
+                            selected_language,
+                        );
                     }
                     if ui
                         .button("Save…")
                         .on_hover_text("Save the current draft")
                         .clicked()
                     {
-                        start_score_dialog(file_ui, ScoreDialogMode::Save);
+                        start_score_dialog(
+                            file_ui,
+                            ScoreDialogMode::Save,
+                            selected_language,
+                        );
                     }
                     if ui
                         .button("Csound files…")
@@ -460,7 +496,20 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         mark_dirty(setter, &params);
                     }
                 });
-                ui.small("Place the caret in the score, then use a plugin's Insert button. Load and Save use .strudel or .txt files.");
+                ui.small(match crate::score_files::ScoreLanguage::from_id(
+                    &params.score_language.lock(),
+                ) {
+                    crate::score_files::ScoreLanguage::Strudel => {
+                        "Strudel supports mini-notation inside pattern strings. Load and Save support .strudel, .mondo, .mini, and .txt."
+                    }
+                    crate::score_files::ScoreLanguage::Mondo => {
+                        "Mondo uses # pipes between patterns and synths. Load and Save support .strudel, .mondo, .mini, and .txt."
+                    }
+                    crate::score_files::ScoreLanguage::Mini => {
+                        "Mini-notation mode accepts one pattern, such as bd [hh sd] bd. Load and Save support .strudel, .mondo, .mini, and .txt."
+                    }
+                });
+                ui.small("Plugin Insert controls follow the selected language. The right-click parameter picker currently supports Strudel calls.");
                 if !file_ui.message.is_empty() {
                     ui.colored_label(Color32::LIGHT_BLUE, &file_ui.message);
                 }
@@ -660,7 +709,19 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                             }
                         } else {
                             menu.separator();
-                            menu.small("Right-click an effect name inside .vst(\"Name\") to browse its parameters.");
+                            match crate::score_files::ScoreLanguage::from_id(
+                                &params.score_language.lock(),
+                            ) {
+                                crate::score_files::ScoreLanguage::Strudel => {
+                                    menu.small("Right-click a plugin name inside .vsti(\"Name\") or .vst(\"Name\") to browse its parameters.");
+                                }
+                                crate::score_files::ScoreLanguage::Mondo => {
+                                    menu.small("Mondo parameter syntax follows the plugin name, for example: # vst ott depth 0.5.");
+                                }
+                                crate::score_files::ScoreLanguage::Mini => {
+                                    menu.small("Mini-notation is one pattern only. Choose Strudel or Mondo for VST calls.");
+                                }
+                            }
                         }
                     });
                 });
@@ -670,7 +731,12 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                 }
                 }
             });
-            draw_plugin_directory(ctx, file_ui, &shared);
+            draw_plugin_directory(
+                ctx,
+                file_ui,
+                &shared,
+                crate::score_files::ScoreLanguage::from_id(&params.score_language.lock()),
+            );
             draw_score_dialog(ctx, file_ui, &params, setter);
             draw_folder_picker(ctx, file_ui, &params, setter);
             draw_csound_editor(ctx, file_ui, &params, setter);
@@ -906,11 +972,27 @@ fn draw_patch_editor(
                         Ok(code) => {
                             let cursor = code.chars().count();
                             file_ui.pending_score_update = Some((code, cursor));
+                            let switched_to_strudel = {
+                                let mut language = params.score_language.lock();
+                                if *language == "strudel" {
+                                    false
+                                } else {
+                                    *language = "strudel".into();
+                                    true
+                                }
+                            };
+                            changed |= switched_to_strudel;
                             file_ui.patch_screen = false;
                             file_ui.patch_message.clear();
-                            file_ui.message = if auto_selected.is_empty() {
-                                "Generated score code. Review it in Score, then press Evaluate."
-                                    .into()
+                            file_ui.message = if switched_to_strudel && auto_selected.is_empty() {
+                                "Generated Strudel code and selected Strudel mode. Review it in Score, then press Evaluate.".into()
+                            } else if switched_to_strudel {
+                                format!(
+                                    "Generated Strudel code and selected Strudel mode using ORC instrument {}. Review it in Score, then press Evaluate.",
+                                    auto_selected.join(", ")
+                                )
+                            } else if auto_selected.is_empty() {
+                                "Generated score code. Review it in Score, then press Evaluate.".into()
                             } else {
                                 format!(
                                     "Generated score code using the ORC instrument {}. Review it in Score, then press Evaluate.",
@@ -2171,12 +2253,54 @@ fn plugin_example(name: &str, instrument: bool) -> String {
     format!("note(\"c3 e3 g3\").{method}({})", quoted_code_string(name))
 }
 
+fn plugin_example_for_language(
+    name: &str,
+    instrument: bool,
+    language: crate::score_files::ScoreLanguage,
+) -> Option<String> {
+    match language {
+        crate::score_files::ScoreLanguage::Strudel => Some(plugin_example(name, instrument)),
+        crate::score_files::ScoreLanguage::Mondo if instrument => Some(format!(
+            "note [c3 e3 g3] # vsti {}",
+            quoted_code_string(name)
+        )),
+        crate::score_files::ScoreLanguage::Mondo => Some(format!(
+            "note [c3 e3 g3] # vst {}",
+            quoted_code_string(name)
+        )),
+        crate::score_files::ScoreLanguage::Mini => None,
+    }
+}
+
 fn plugin_midi_example(name: &str, instrument: bool, target: Option<&str>) -> String {
     let target = match target {
         Some(target) => format!("vsti {}", quoted_code_string(target)),
         None => "rustel \"sine\"".into(),
     };
     plugin_midi_target_example(name, instrument, &target)
+}
+
+fn plugin_midi_example_for_language(
+    name: &str,
+    instrument: bool,
+    target: Option<&str>,
+    language: crate::score_files::ScoreLanguage,
+) -> Option<String> {
+    match language {
+        crate::score_files::ScoreLanguage::Strudel => {
+            Some(plugin_midi_example(name, instrument, target))
+        }
+        crate::score_files::ScoreLanguage::Mondo => {
+            let target = match target {
+                Some(target) => format!("vsti {}", quoted_code_string(target)),
+                None => "rustel \"sine\"".into(),
+            };
+            plugin_midi_target_example_for_language(name, instrument, &target, language)
+        }
+        crate::score_files::ScoreLanguage::Mini => {
+            Some(plugin_midi_example(name, instrument, target))
+        }
+    }
 }
 
 fn plugin_midi_target_example(name: &str, instrument: bool, target: &str) -> String {
@@ -2187,7 +2311,33 @@ fn plugin_midi_target_example(name: &str, instrument: bool, target: &str) -> Str
     )
 }
 
-fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared: &Shared) {
+fn plugin_midi_target_example_for_language(
+    name: &str,
+    instrument: bool,
+    target: &str,
+    language: crate::score_files::ScoreLanguage,
+) -> Option<String> {
+    let method = if instrument { "vsti" } else { "vst" };
+    match language {
+        crate::score_files::ScoreLanguage::Strudel => {
+            Some(plugin_midi_target_example(name, instrument, target))
+        }
+        crate::score_files::ScoreLanguage::Mondo => Some(format!(
+            "// MIDI target: {target}\nnote [c4] # {method} {}",
+            quoted_code_string(name)
+        )),
+        crate::score_files::ScoreLanguage::Mini => {
+            Some(plugin_midi_target_example(name, instrument, target))
+        }
+    }
+}
+
+fn draw_plugin_directory(
+    ctx: &egui::Context,
+    file_ui: &mut ScoreFileUi,
+    shared: &Shared,
+    language: crate::score_files::ScoreLanguage,
+) {
     if !file_ui.plugin_directory_open {
         return;
     }
@@ -2349,6 +2499,7 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                                 &mut reorder,
                                 &mut close_after_insert,
                                 file_ui,
+                                language,
                             );
                         }
                         if sort == crate::vst_catalog::VstSort::Manual && !query.is_empty() {
@@ -2402,6 +2553,7 @@ fn draw_plugin_directory(ctx: &egui::Context, file_ui: &mut ScoreFileUi, shared:
                                                 &mut reorder,
                                                 &mut close_after_insert,
                                                 file_ui,
+                                                language,
                                             );
                                         }
                                     });
@@ -2449,6 +2601,7 @@ fn draw_plugin_row(
     reorder: &mut Option<(usize, i8)>,
     close_after_insert: &mut bool,
     file_ui: &mut ScoreFileUi,
+    language: crate::score_files::ScoreLanguage,
 ) {
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
@@ -2514,9 +2667,19 @@ fn draw_plugin_row(
             } else {
                 "Insert effect"
             };
-            if ui.small_button(insert_label).clicked() {
-                file_ui.pending_insert = Some(plugin_example(&plugin.name, plugin.instrument));
+            if ui
+                .add_enabled(
+                    language != crate::score_files::ScoreLanguage::Mini,
+                    egui::Button::new(insert_label),
+                )
+                .clicked()
+            {
+                file_ui.pending_insert =
+                    plugin_example_for_language(&plugin.name, plugin.instrument, language);
                 *close_after_insert = true;
+            }
+            if language == crate::score_files::ScoreLanguage::Mini {
+                ui.small("Choose Strudel or Mondo to insert a VST call.");
             }
             let midi_index_label = if plugin.midi_source {
                 "Remove from MIDI index"
@@ -2534,11 +2697,20 @@ fn draw_plugin_row(
             if !can_add_to_midi_index {
                 ui.small("Scan this plugin successfully before adding it to the MIDI index.");
             }
+            if language == crate::score_files::ScoreLanguage::Mini {
+                ui.small(
+                    "MIDI source routing uses directives, so it also works in Mini-notation mode.",
+                );
+            }
             ui.menu_button("MIDI source", |ui| {
                 ui.small("For a plugin that outputs MIDI; the tag is optional.");
                 if ui.button("Route to Rustel sine").clicked() {
-                    file_ui.pending_insert =
-                        Some(plugin_midi_example(&plugin.name, plugin.instrument, None));
+                    file_ui.pending_insert = plugin_midi_example_for_language(
+                        &plugin.name,
+                        plugin.instrument,
+                        None,
+                        language,
+                    );
                     *close_after_insert = true;
                     ui.close_menu();
                 }
@@ -2548,14 +2720,15 @@ fn draw_plugin_row(
                     if ui.button("Insert sample route").clicked()
                         && !file_ui.midi_sample_target.trim().is_empty()
                     {
-                        file_ui.pending_insert = Some(plugin_midi_target_example(
+                        file_ui.pending_insert = plugin_midi_target_example_for_language(
                             &plugin.name,
                             plugin.instrument,
                             &format!(
                                 "sample {}",
                                 quoted_code_string(file_ui.midi_sample_target.trim())
                             ),
-                        ));
+                            language,
+                        );
                         *close_after_insert = true;
                         ui.close_menu();
                     }
@@ -2566,14 +2739,15 @@ fn draw_plugin_row(
                     if ui.button("Insert wavetable route").clicked()
                         && !file_ui.midi_wavetable_target.trim().is_empty()
                     {
-                        file_ui.pending_insert = Some(plugin_midi_target_example(
+                        file_ui.pending_insert = plugin_midi_target_example_for_language(
                             &plugin.name,
                             plugin.instrument,
                             &format!(
                                 "wavetable {}",
                                 quoted_code_string(file_ui.midi_wavetable_target.trim())
                             ),
-                        ));
+                            language,
+                        );
                         *close_after_insert = true;
                         ui.close_menu();
                     }
@@ -2584,22 +2758,24 @@ fn draw_plugin_row(
                     if ui.button("Insert graph route").clicked()
                         && !file_ui.midi_graph_target.trim().is_empty()
                     {
-                        file_ui.pending_insert = Some(plugin_midi_target_example(
+                        file_ui.pending_insert = plugin_midi_target_example_for_language(
                             &plugin.name,
                             plugin.instrument,
                             &format!("graph {}", file_ui.midi_graph_target.trim()),
-                        ));
+                            language,
+                        );
                         *close_after_insert = true;
                         ui.close_menu();
                     }
                 });
                 for target in targets {
                     if ui.button(format!("Route to {}", target.name)).clicked() {
-                        file_ui.pending_insert = Some(plugin_midi_example(
+                        file_ui.pending_insert = plugin_midi_example_for_language(
                             &plugin.name,
                             plugin.instrument,
                             Some(&target.name),
-                        ));
+                            language,
+                        );
                         *close_after_insert = true;
                         ui.close_menu();
                     }
@@ -2927,8 +3103,9 @@ mod vst_code_generation_tests {
         PATCH_NODE_COLLISION_HEIGHT, PATCH_NODE_COLUMN_STEP, PATCH_NODE_WIDTH, PluginPickerFilter,
         VstCallKind, find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter,
         list_orc_files, next_open_patch_position, orc_picker_start_directory,
-        plugin_category_group, plugin_example, plugin_matches_search, plugin_midi_example,
-        plugin_midi_target_example, plugin_picker_label, plugin_picker_matches,
+        plugin_category_group, plugin_example, plugin_example_for_language, plugin_matches_search,
+        plugin_midi_example, plugin_midi_example_for_language, plugin_midi_target_example,
+        plugin_midi_target_example_for_language, plugin_picker_label, plugin_picker_matches,
         portable_orc_reference, rebase_portable_orc_references, replace_char_range,
         resolved_orc_path, should_use_portable_orchestra_root, sort_vst_plugins,
         text_at_char_range, trusted_orchestra_folder,
@@ -2949,6 +3126,41 @@ mod vst_code_generation_tests {
         assert_eq!(
             plugin_example("Room Verb", false),
             "note(\"c3 e3 g3\").vst(\"Room Verb\")"
+        );
+    }
+
+    #[test]
+    fn plugin_insertions_follow_strudel_and_mondo_modes_but_not_mini_mode() {
+        use crate::score_files::ScoreLanguage;
+
+        assert_eq!(
+            plugin_example_for_language("Soft Keys", true, ScoreLanguage::Mondo),
+            Some("note [c3 e3 g3] # vsti \"Soft Keys\"".into())
+        );
+        assert_eq!(
+            plugin_example_for_language("Room Verb", false, ScoreLanguage::Mondo),
+            Some("note [c3 e3 g3] # vst \"Room Verb\"".into())
+        );
+        assert_eq!(
+            plugin_example_for_language("Soft Keys", true, ScoreLanguage::Mini),
+            None
+        );
+        assert_eq!(
+            plugin_midi_example_for_language("Arp", false, None, ScoreLanguage::Mondo),
+            Some("// MIDI target: rustel \"sine\"\nnote [c4] # vst \"Arp\"".into())
+        );
+        assert_eq!(
+            plugin_midi_example_for_language("Arp", false, None, ScoreLanguage::Mini),
+            Some("// MIDI target: rustel \"sine\"\nnote(\"c4\").vst(\"Arp\")".into())
+        );
+        assert_eq!(
+            plugin_midi_target_example_for_language(
+                "Arp",
+                true,
+                "vsti \"Soft Keys\"",
+                ScoreLanguage::Mondo
+            ),
+            Some("// MIDI target: vsti \"Soft Keys\"\nnote [c4] # vsti \"Arp\"".into())
         );
     }
 
@@ -4087,7 +4299,11 @@ fn set_trusted_orchestra_folder(
     }
 }
 
-fn start_score_dialog(file_ui: &mut ScoreFileUi, mode: ScoreDialogMode) {
+fn start_score_dialog(
+    file_ui: &mut ScoreFileUi,
+    mode: ScoreDialogMode,
+    language: crate::score_files::ScoreLanguage,
+) {
     let directory = match crate::score_files::prepare_scores_directory() {
         Ok(directory) => directory,
         Err(error) => {
@@ -4108,7 +4324,8 @@ fn start_score_dialog(file_ui: &mut ScoreFileUi, mode: ScoreDialogMode) {
         directory,
         files,
         selected: None,
-        filename: "score.strudel".into(),
+        language,
+        filename: format!("score.{}", language.extension()),
         confirm_overwrite: false,
         error: None,
     });
@@ -4140,7 +4357,7 @@ fn draw_score_dialog(
             ui.label(format!("Scores folder: {}", dialog.directory.display()));
             ui.separator();
             if dialog.mode == ScoreDialogMode::Save {
-                ui.label("Filename (.strudel or .txt)");
+                ui.label("Filename (.strudel, .mondo, .mini, or .txt)");
                 if ui.text_edit_singleline(&mut dialog.filename).changed() {
                     dialog.confirm_overwrite = false;
                 }
@@ -4197,7 +4414,11 @@ fn draw_score_dialog(
                     })
                     .clicked()
                 {
-                    match crate::score_files::score_file_path(&dialog.directory, &dialog.filename) {
+                    match crate::score_files::score_file_path_for_language(
+                        &dialog.directory,
+                        &dialog.filename,
+                        dialog.language,
+                    ) {
                         Ok(path) if path.exists() && !dialog.confirm_overwrite => {
                             dialog.confirm_overwrite = true;
                         }
@@ -4219,6 +4440,9 @@ fn draw_score_dialog(
         Some(ScoreDialogAction::Load(path)) => match crate::score_files::read_score_file(&path) {
             Ok(source) => {
                 *params.draft.lock() = source;
+                if let Some(language) = crate::score_files::ScoreLanguage::from_path(&path) {
+                    *params.score_language.lock() = language.id().to_owned();
+                }
                 mark_dirty(setter, params);
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                 file_ui.message = format!("Loaded {name}. Press Evaluate to apply it.");

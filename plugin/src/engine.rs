@@ -1928,7 +1928,16 @@ mod vst_entry_repair_tests {
 
 fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
     let mut last_request = u64::MAX;
-    let mut last_key = (0, 0, 0, 0_u64, false, String::new(), String::new());
+    let mut last_key = (
+        0,
+        0,
+        0,
+        0_u64,
+        false,
+        String::new(),
+        String::new(),
+        String::new(),
+    );
     let mut last_applied = String::new();
     let mut parameter_lookup = None;
     while !shared.shutdown.load(Ordering::Acquire) {
@@ -2054,7 +2063,11 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
         let allow_csound = params.allow_csound.value();
         let orchestra_root = params.csound_orchestra_root.lock().clone();
         let vst3_folders = params.vst3_folders.lock().clone();
-        let key = (
+        let selected_language =
+            crate::score_files::ScoreLanguage::from_id(&params.score_language.lock());
+        let applied_language =
+            crate::score_files::ScoreLanguage::from_id(&params.applied_language.lock());
+        let mut key = (
             sample_rate,
             cycles,
             beats,
@@ -2062,6 +2075,7 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
             allow_csound,
             orchestra_root.clone(),
             vst3_folders.clone(),
+            applied_language.id().to_owned(),
         );
         let applied = params.applied.lock().clone();
         if sample_rate != 0
@@ -2073,13 +2087,19 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
             } else {
                 applied.clone()
             };
+            let language = if explicit {
+                selected_language
+            } else {
+                applied_language
+            };
             *shared.status.lock() = if allow_csound {
                 "Preparing score and rendering trusted Csound phrase…".into()
             } else {
                 "Preparing score…".into()
             };
-            let result = compiler::compile(
+            let result = compiler::compile_with_language(
                 &source,
+                language.runtime_language(),
                 sample_rate,
                 bpm,
                 cycles,
@@ -2107,6 +2127,10 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                                 old.dispose();
                             }
                             *params.applied.lock() = source.clone();
+                            if explicit {
+                                *params.applied_language.lock() = language.id().to_owned();
+                                key.7 = language.id().to_owned();
+                            }
                             last_applied = source;
                             *shared.status.lock() = if let Some(rendered_source) = rendered_source
                                 && diagnostics.is_empty()

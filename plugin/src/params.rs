@@ -18,6 +18,10 @@ pub struct RustelParams {
     pub draft: Arc<Mutex<String>>,
     #[persist = "applied-score"]
     pub applied: Arc<Mutex<String>>,
+    #[persist = "score-language"]
+    pub score_language: Arc<Mutex<String>>,
+    #[persist = "applied-score-language"]
+    pub applied_language: Arc<Mutex<String>>,
     #[persist = "csound-orchestra-root"]
     pub csound_orchestra_root: Arc<Mutex<String>>,
     #[persist = "vst3-folders"]
@@ -47,6 +51,8 @@ impl Default for RustelParams {
             editor: EguiState::from_size(900, 650),
             draft: Arc::new(Mutex::new(DEFAULT_SCORE.into())),
             applied: Arc::new(Mutex::new(DEFAULT_SCORE.into())),
+            score_language: Arc::new(Mutex::new("strudel".into())),
+            applied_language: Arc::new(Mutex::new("strudel".into())),
             csound_orchestra_root: Arc::new(Mutex::new(String::new())),
             vst3_folders: Arc::new(Mutex::new(String::new())),
             patch_graph: Arc::new(Mutex::new(String::new())),

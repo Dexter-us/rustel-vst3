@@ -10,7 +10,7 @@ The source is checked with Rust 1.100.0. The focused audio check verifies that a
 
 ## What this version does
 
-- Edit Strudel scores inside the native plugin window, and load or save `.strudel` and `.txt` score files. A separate Csound source editor handles `.orc` and `.csd` text.
+- Edit Strudel, Mondo, and mini-notation scores inside the native plugin window, and load or save `.strudel`, `.mondo`, `.mini`, and `.txt` score files. A separate Csound source editor handles `.orc` and `.csd` text.
 - Use the visual **Patch** screen to connect note sources, Rustel sounds, samples, wavetables, KabelSalat, Csound, VST3 instruments, and effects; generate ordinary Rustel score code from the patch.
 - Press **Evaluate** or **Ctrl+Enter** to prepare the score without evaluating JavaScript in the audio callback.
 - Use built-in synths and the bundled `bd` kick sample.
@@ -109,6 +109,24 @@ stack(
 ```
 
 After the status says **Ready**, press **Evaluate** to apply the score; playback starts automatically while **Enabled** is on. Turn on **Follow DAW** if you want it to wait for host playback. Loading a preset only replaces the draft. Output gain starts at −6 dB. This is not a brick-wall limiter: keep listening volume low while trying scores.
+
+## Score languages
+
+Choose **Strudel**, **Mondo**, or **Mini-notation** in the Score editor. Loading a `.strudel`, `.mondo`, or `.mini` file selects its language; a `.txt` file keeps the current selection. Saving without an extension uses the selected language's extension. The choice and the last accepted score language are saved with the DAW project. Press **Evaluate** to apply a draft in its selected language.
+
+Strudel remains the default. Its strings use mini-notation, for example `note("c4 ~ [eb4 g4]")`. Mondo is a separate full score language:
+
+```text
+note [c2 eb2 g2] # vsti "Your instrument" # vst ott depth 0.5
+```
+
+Mini-notation mode treats the entire editor as one sound pattern, with no JavaScript wrapper:
+
+```text
+bd [bd bd] bd
+```
+
+Use Strudel or Mondo for VST calls and general score expressions. Use Strudel for Csound code. Patch **Generate Code** and the built-in Examples use Strudel and switch the editor back to Strudel mode. The VST parameter context menu currently recognizes Strudel calls; in Mondo, set parameters directly after the plugin name, such as `# vst ott depth 0.5`.
 
 ## VST3 instruments and effects
 

@@ -622,9 +622,80 @@ fn prepare_live_vsti_target(
     ))
 }
 
-fn prepare_score_plugins(source: &str, cancelled: &AtomicBool) -> Result<(), String> {
+fn score_vst_names(source: &str, language: Language) -> Vec<String> {
+    let mut names = rustel_runtime::vst::names_in_source(source);
+    if language == Language::Mondo {
+        for name in mondo_vst_names(source) {
+            if !names.iter().any(|known| known == &name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn mondo_vst_names(source: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = source;
+    while let Some(pipe) = rest.find('#') {
+        rest = &rest[pipe + 1..];
+        let call = rest.trim_start();
+        let call_end = call
+            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .unwrap_or(call.len());
+        let call_name = &call[..call_end];
+        if !matches!(call_name, "vst" | "vsti") {
+            continue;
+        }
+
+        let argument = call[call_end..].trim_start();
+        let Some(first) = argument.chars().next() else {
+            continue;
+        };
+        let name = if matches!(first, '"' | '\'' | '`') {
+            let quote = first;
+            let mut escaped = false;
+            let mut value = String::new();
+            let mut closed = false;
+            for character in argument.chars().skip(1) {
+                if escaped {
+                    value.push(character);
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == quote {
+                    closed = true;
+                    break;
+                } else {
+                    value.push(character);
+                }
+            }
+            closed.then_some(value)
+        } else {
+            let end = argument
+                .find(|character: char| {
+                    character.is_whitespace() || matches!(character, '#' | ',' | '|' | '}')
+                })
+                .unwrap_or(argument.len());
+            (end > 0).then(|| argument[..end].to_owned())
+        };
+        if let Some(name) = name
+            && !name.is_empty()
+            && !names.iter().any(|known| known == &name)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+fn prepare_score_plugins(
+    source: &str,
+    language: Language,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     let host = rustel_runtime::vst::host();
-    let names = rustel_runtime::vst::names_in_source(source);
+    let names = score_vst_names(source, language);
     for name in &names {
         host.resolve(name, false);
     }
@@ -652,9 +723,9 @@ fn prepare_score_plugins(source: &str, cancelled: &AtomicBool) -> Result<(), Str
     Ok(())
 }
 
-fn source_uses_indexed_midi(source: &str) -> Result<bool, String> {
+fn source_uses_indexed_midi(source: &str, language: Language) -> Result<bool, String> {
     let host = rustel_runtime::vst::host();
-    let names = rustel_runtime::vst::names_in_source(source)
+    let names = score_vst_names(source, language)
         .into_iter()
         .filter_map(|name| host.loaded(&name).map(|plugin| plugin.name().to_owned()))
         .collect::<Vec<_>>();
@@ -892,8 +963,35 @@ fn render_midi_to_vsti(
     Ok(audio)
 }
 
+#[cfg(test)]
 pub fn compile(
     source: &str,
+    sample_rate: u32,
+    bpm: f64,
+    cycles: i32,
+    beats_per_cycle: i32,
+    allow_csound: bool,
+    orchestra_root: &str,
+    vst3_folders: &str,
+    cancelled: &AtomicBool,
+) -> Result<Box<PreparedPlan>, String> {
+    compile_with_language(
+        source,
+        Language::Strudel,
+        sample_rate,
+        bpm,
+        cycles,
+        beats_per_cycle,
+        allow_csound,
+        orchestra_root,
+        vst3_folders,
+        cancelled,
+    )
+}
+
+pub fn compile_with_language(
+    source: &str,
+    language: Language,
     sample_rate: u32,
     bpm: f64,
     cycles: i32,
@@ -917,7 +1015,7 @@ pub fn compile(
     if !csound_routes.is_empty() && live_source.is_none() {
         return Err("Csound channel routes need a live MIDI VST3 source.".into());
     }
-    let uses_vst = !rustel_runtime::vst::names_in_source(source).is_empty();
+    let uses_vst = !score_vst_names(source, language).is_empty();
     if (midi_target.is_some() || !csound_routes.is_empty()) && !uses_vst && live_source.is_none() {
         return Err("A MIDI target needs a hosted VST3 MIDI source in the score.".into());
     }
@@ -1060,20 +1158,25 @@ pub fn compile(
         session
             .enable_default_samples()
             .map_err(|error| error.to_string())?;
+    } else {
+        // Strudel, Mondo, and standalone mini-notation may name samples.
+        // Arm loading lazily so oscillator-only scores do not fetch sample
+        // banks, while sample patterns can still render.
+        session.enable_default_samples_on_demand();
     }
     session
         .set_query_hap_budget(MAX_EVENTS as u64)
         .map_err(|error| error.to_string())?;
     session
-        .evaluate_cancellable(source, Language::Strudel, cancelled)
+        .evaluate_cancellable(source, language, cancelled)
         .map_err(|error| error.to_string())?;
     // The DAW, not setcps/setcpm in a score, owns the clock.
     session.retime(0.0, cps, 0.0);
     let indexed_midi = if uses_vst && !requires_csound && midi_target.is_none() {
         // Resolving before conversion prevents the first evaluation from
         // silently losing the VST while its lazy load is still pending.
-        prepare_score_plugins(source, cancelled)?;
-        source_uses_indexed_midi(source)?
+        prepare_score_plugins(source, language, cancelled)?;
+        source_uses_indexed_midi(source, language)?
     } else {
         false
     };
@@ -1353,7 +1456,7 @@ mod editor_playback_tests {
                 host.scan(std::slice::from_ref(&root));
                 host.wait_idle();
                 let source = "note('c4').vsti('Rustel Fixture Tone', { Gain: 0.75 }).vst('Rustel Fixture', { gain: 0.25 })";
-                prepare_score_plugins(source, &AtomicBool::new(false)).unwrap();
+                prepare_score_plugins(source, Language::Strudel, &AtomicBool::new(false)).unwrap();
                 let mut session = Session::with_config(
                     SessionConfig::default()
                         .with_sample_rate(48_000)
@@ -1766,6 +1869,64 @@ mod midi_routing_tests {
 mod tests {
     use super::*;
     use rustel_engine::{QUERY_WORKER_STACK_BYTES, audio::AudioBackend};
+
+    #[test]
+    fn recognizes_mondo_vst_and_vsti_pipeline_names() {
+        assert_eq!(
+            mondo_vst_names(
+                r#"note [c2 eb2] # vsti "Serum 2" # vst ott # vst "Valhalla Supermassive""#
+            ),
+            ["Serum 2", "ott", "Valhalla Supermassive"]
+        );
+        assert_eq!(
+            score_vst_names(
+                r#"note [c2 eb2] # vsti "Serum 2" # vst ott"#,
+                Language::Mondo
+            ),
+            ["Serum 2", "ott"]
+        );
+    }
+
+    #[test]
+    fn prepares_mondo_and_mini_scores_with_the_selected_language() {
+        std::thread::Builder::new()
+            .stack_size(QUERY_WORKER_STACK_BYTES)
+            .spawn(|| {
+                let cancelled = AtomicBool::new(false);
+                let mondo = compile_with_language(
+                    "note [c4 e4 g4]",
+                    Language::Mondo,
+                    48_000,
+                    120.0,
+                    1,
+                    4,
+                    false,
+                    "",
+                    "",
+                    &cancelled,
+                )
+                .expect("Mondo score should prepare");
+                assert_eq!(mondo.notes.len(), 3);
+
+                let mini = compile_with_language(
+                    "bd [bd bd]",
+                    Language::Mini,
+                    48_000,
+                    120.0,
+                    1,
+                    4,
+                    false,
+                    "",
+                    "",
+                    &cancelled,
+                )
+                .expect("Mini-notation score should prepare");
+                assert!(!mini.notes.is_empty());
+            })
+            .expect("language compiler worker")
+            .join()
+            .expect("language compile test");
+    }
 
     #[test]
     fn prepares_audible_synth_notes_and_refuses_invalid_javascript() {
