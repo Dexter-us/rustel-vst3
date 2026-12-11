@@ -47,10 +47,17 @@ struct ScoreFileUi {
 #[derive(Clone, Debug)]
 struct VstCodeTarget {
     name: String,
+    kind: VstCallKind,
     name_bytes: std::ops::Range<usize>,
     call_close_byte: usize,
     has_second_argument: bool,
     parameter_object_bytes: Option<std::ops::Range<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VstCallKind {
+    Effect,
+    Instrument,
 }
 
 struct FolderPicker {
@@ -576,18 +583,22 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
 
                         if let Some(target) = context {
                             menu.separator();
-                            menu.label(format!("Effect parameters · {}", target.name));
+                            let kind = match target.kind {
+                                VstCallKind::Effect => "Effect",
+                                VstCallKind::Instrument => "Instrument",
+                            };
+                            menu.label(format!("{kind} parameters · {}", target.name));
                             let state = shared.vst_parameter_state.lock().clone();
                             if state.plugin != target.name || state.loading {
                                 shared.request_vst_parameters(&target.name);
                                 menu.colored_label(
                                     Color32::LIGHT_BLUE,
-                                    "Loading the effect and its parameters…",
+                                    "Loading the plugin and its parameters…",
                                 );
                             } else if let Some(error) = state.error {
                                 menu.colored_label(Color32::LIGHT_RED, error);
                             } else if state.parameters.is_empty() {
-                                menu.label("This effect has no exposed parameters.");
+                                menu.label("This plugin has no exposed parameters.");
                             } else {
                                 if target.has_second_argument
                                     && target.parameter_object_bytes.is_none()
@@ -1947,71 +1958,81 @@ fn find_vst_call_at_char(source: &str, cursor_char: usize) -> Option<VstCodeTarg
         .char_indices()
         .nth(cursor_char)
         .map_or(source.len(), |(byte, _)| byte);
-    for (start, _) in source.match_indices(".vst(") {
-        if start > 0
-            && source[..start]
-                .chars()
-                .next_back()
-                .is_some_and(|character| character.is_alphanumeric() || character == '_')
-        {
-            continue;
-        }
-        let open_paren = start + 4;
-        let bytes = source.as_bytes();
-        let mut quote_at = open_paren + 1;
-        while bytes.get(quote_at).is_some_and(u8::is_ascii_whitespace) {
-            quote_at += 1;
-        }
-        let Some(&quote) = bytes.get(quote_at) else {
-            continue;
-        };
-        if quote != b'"' && quote != b'\'' {
-            continue;
-        }
-        let name_start = quote_at + 1;
-        let mut name_end = name_start;
-        let mut escaped = false;
-        while let Some(&byte) = bytes.get(name_end) {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == quote {
-                break;
+    for (call, kind) in [
+        (".vst(", VstCallKind::Effect),
+        (".vsti(", VstCallKind::Instrument),
+    ] {
+        for (start, _) in source.match_indices(call) {
+            if start > 0
+                && source[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|character| character.is_alphanumeric() || character == '_')
+            {
+                continue;
             }
-            name_end += 1;
-        }
-        if bytes.get(name_end) != Some(&quote) || cursor_byte < name_start || cursor_byte > name_end
-        {
-            continue;
-        }
-        let name = decode_js_string(&source[name_start..name_end]);
-        let Some(call_close_byte) = matching_delimiter(source, open_paren, b'(', b')') else {
-            continue;
-        };
-        let mut after_name = name_end + 1;
-        while bytes.get(after_name).is_some_and(u8::is_ascii_whitespace) {
-            after_name += 1;
-        }
-        let has_second_argument = bytes.get(after_name) == Some(&b',');
-        let parameter_object_bytes = if has_second_argument {
-            let mut argument = after_name + 1;
-            while bytes.get(argument).is_some_and(u8::is_ascii_whitespace) {
-                argument += 1;
+            let open_paren = start + call.len() - 1;
+            let bytes = source.as_bytes();
+            let mut quote_at = open_paren + 1;
+            while bytes.get(quote_at).is_some_and(u8::is_ascii_whitespace) {
+                quote_at += 1;
             }
-            (bytes.get(argument) == Some(&b'{'))
-                .then(|| matching_delimiter(source, argument, b'{', b'}').map(|end| argument..end))
-                .flatten()
-        } else {
-            None
-        };
-        return Some(VstCodeTarget {
-            name,
-            name_bytes: name_start..name_end,
-            call_close_byte,
-            has_second_argument,
-            parameter_object_bytes,
-        });
+            let Some(&quote) = bytes.get(quote_at) else {
+                continue;
+            };
+            if quote != b'"' && quote != b'\'' {
+                continue;
+            }
+            let name_start = quote_at + 1;
+            let mut name_end = name_start;
+            let mut escaped = false;
+            while let Some(&byte) = bytes.get(name_end) {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == quote {
+                    break;
+                }
+                name_end += 1;
+            }
+            if bytes.get(name_end) != Some(&quote)
+                || cursor_byte < name_start
+                || cursor_byte > name_end
+            {
+                continue;
+            }
+            let name = decode_js_string(&source[name_start..name_end]);
+            let Some(call_close_byte) = matching_delimiter(source, open_paren, b'(', b')') else {
+                continue;
+            };
+            let mut after_name = name_end + 1;
+            while bytes.get(after_name).is_some_and(u8::is_ascii_whitespace) {
+                after_name += 1;
+            }
+            let has_second_argument = bytes.get(after_name) == Some(&b',');
+            let parameter_object_bytes = if has_second_argument {
+                let mut argument = after_name + 1;
+                while bytes.get(argument).is_some_and(u8::is_ascii_whitespace) {
+                    argument += 1;
+                }
+                (bytes.get(argument) == Some(&b'{'))
+                    .then(|| {
+                        matching_delimiter(source, argument, b'{', b'}').map(|end| argument..end)
+                    })
+                    .flatten()
+            } else {
+                None
+            };
+            return Some(VstCodeTarget {
+                name,
+                kind,
+                name_bytes: name_start..name_end,
+                call_close_byte,
+                has_second_argument,
+                parameter_object_bytes,
+            });
+        }
     }
     None
 }
@@ -2904,13 +2925,13 @@ fn set_trusted_orchestra_root_value(folder: &std::path::Path, params: &RustelPar
 mod vst_code_generation_tests {
     use super::{
         PATCH_NODE_COLLISION_HEIGHT, PATCH_NODE_COLUMN_STEP, PATCH_NODE_WIDTH, PluginPickerFilter,
-        find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter, list_orc_files,
-        next_open_patch_position, orc_picker_start_directory, plugin_category_group,
-        plugin_example, plugin_matches_search, plugin_midi_example, plugin_midi_target_example,
-        plugin_picker_label, plugin_picker_matches, portable_orc_reference,
-        rebase_portable_orc_references, replace_char_range, resolved_orc_path,
-        should_use_portable_orchestra_root, sort_vst_plugins, text_at_char_range,
-        trusted_orchestra_folder,
+        VstCallKind, find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter,
+        list_orc_files, next_open_patch_position, orc_picker_start_directory,
+        plugin_category_group, plugin_example, plugin_matches_search, plugin_midi_example,
+        plugin_midi_target_example, plugin_picker_label, plugin_picker_matches,
+        portable_orc_reference, rebase_portable_orc_references, replace_char_range,
+        resolved_orc_path, should_use_portable_orchestra_root, sort_vst_plugins,
+        text_at_char_range, trusted_orchestra_folder,
     };
     use crate::{
         engine::{VstParameterChoice, VstPluginEntry},
@@ -2977,7 +2998,7 @@ mod vst_code_generation_tests {
     }
 
     #[test]
-    fn right_click_target_finds_vst_effect_name_and_ignores_vsti() {
+    fn right_click_target_finds_effect_and_instrument_names() {
         let source = r#"note("c3").vsti("Keys").vst("Room Verb")"#;
         let cursor = source
             .chars()
@@ -2985,13 +3006,16 @@ mod vst_code_generation_tests {
             .unwrap();
         let target = find_vst_call_at_char(source, cursor).expect("effect name");
         assert_eq!(target.name, "Room Verb");
+        assert_eq!(target.kind, VstCallKind::Effect);
 
         let instrument = r#"note("c3").vsti("Keys")"#;
         let cursor = instrument
             .chars()
             .position(|character| character == 'K')
             .unwrap();
-        assert!(find_vst_call_at_char(instrument, cursor).is_none());
+        let target = find_vst_call_at_char(instrument, cursor).expect("instrument name");
+        assert_eq!(target.name, "Keys");
+        assert_eq!(target.kind, VstCallKind::Instrument);
     }
 
     #[test]
@@ -3034,6 +3058,49 @@ mod vst_code_generation_tests {
         assert_eq!(
             updated,
             r#"note("c3").vst("Room Verb", { decay: 0.7, "mix": 0.5 })"#
+        );
+    }
+
+    #[test]
+    fn parameter_choice_adds_a_normalized_value_to_instrument_call() {
+        let source = r#"note("c3").vsti("Keys")"#;
+        let cursor = source
+            .chars()
+            .position(|character| character == 'K')
+            .unwrap();
+        let target = find_vst_call_at_char(source, cursor).expect("instrument name");
+        let parameter = VstParameterChoice {
+            key: "cutoff".into(),
+            name: "Cutoff".into(),
+            group: "Filter".into(),
+            default_value: 0.625,
+            default_shown: "0.625".into(),
+        };
+        let (updated, _) =
+            insert_vst_parameter(source, &target, &parameter).expect("updated instrument");
+        assert_eq!(updated, r#"note("c3").vsti("Keys", { "cutoff": 0.625 })"#);
+    }
+
+    #[test]
+    fn parameter_choice_appends_to_an_existing_instrument_options_object() {
+        let source = r#"note("c3").vsti("Keys", { preset: "Warm" })"#;
+        let cursor = source
+            .chars()
+            .position(|character| character == 'K')
+            .unwrap();
+        let target = find_vst_call_at_char(source, cursor).expect("instrument name");
+        let parameter = VstParameterChoice {
+            key: "gain".into(),
+            name: "Gain".into(),
+            group: String::new(),
+            default_value: 0.75,
+            default_shown: "0.75".into(),
+        };
+        let (updated, _) =
+            insert_vst_parameter(source, &target, &parameter).expect("updated instrument");
+        assert_eq!(
+            updated,
+            r#"note("c3").vsti("Keys", { preset: "Warm", "gain": 0.75 })"#
         );
     }
 

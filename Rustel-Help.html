@@ -192,7 +192,7 @@
     <div class="badges" aria-label="Product details">
       <span class="badge">Windows x64</span>
       <span class="badge">VST3 instrument</span>
-      <span class="badge">Version 0.1.29</span>
+      <span class="badge">Version 0.1.30</span>
       <span class="badge">Manufacturer: Dexter U.S.</span>
       <span class="badge">Csound 6.18.1 bundled</span>
     </div>
@@ -272,14 +272,14 @@
         <p>If old copies appear or a plugin bundle is missing, use <strong>Repair plugin index</strong> in the plugin-list popup. It refreshes the selected folders, hides unavailable bundle paths, retries new or failed bundles, and combines duplicate plugin IDs while preferring a copy Rustel loaded successfully. Successful scan results are kept, and plugin files and MIDI tags are not deleted. This is normally much faster than a full scan.</p>
         <p>The bundled <code>RustelVstWorker.exe</code> examines each plugin in a separate helper process. The editor shows the plugin or bundle currently being checked. Each plugin class has a 30-second limit; if one hangs, its helper process is stopped and scanning continues with other bundles. The scan has a two-hour safety limit if there are many new or failed bundles. The helper should run without opening a console window and belongs beside <code>Rustel.vst3</code> in the portable package; it is not itself a plugin folder to scan.</p>
         <h3>Play a VST3 instrument</h3>
-        <p><code>.vsti("Plugin Name")</code> sends score notes—including pitch, velocity, and note length—to the named instrument:</p>
-        <pre><code>note("c2 e2 g2").vsti("Your instrument")</code></pre>
+        <p><code>.vsti("Plugin Name", { parameter: value })</code> sends score notes—including pitch, velocity, and note length—to the named instrument, and sets any parameters in the options object. Parameter values are normalized from 0 to 1:</p>
+        <pre><code>note("c2 e2 g2").vsti("Your instrument", { cutoff: 0.6 })</code></pre>
         <h3>Process sound through an effect</h3>
         <p><code>.vst("Plugin Name", { parameter: value })</code> adds an audio effect. Chain it after the sound or instrument you want processed. Parameter names must match the controls exposed by the VST3, and values are normalized from 0 to 1:</p>
         <pre><code>note("c2 e2 g2")
   .vsti("Your instrument")
   .vst("Your effect", { mix: 0.5 })</code></pre>
-        <p>To find the correct parameter names, right-click the effect name inside <code>.vst("...")</code> in the score editor. Rustel loads the effect's exposed controls in the background; choose a control to insert its default value into the effect call. The score editor's right-click menu also has Copy, Cut, and Paste actions.</p>
+        <p>To find the correct parameter names, right-click a plugin name inside <code>.vsti("...")</code> or <code>.vst("...")</code> in the score editor. Rustel loads that plugin's exposed controls in the background; choose a control to insert its default value into the instrument or effect call. Edit the normalized value and press <strong>Evaluate</strong> to apply it. The score editor's right-click menu also has Copy, Cut, and Paste actions.</p>
         <h3>Open an instrument or effect's own window</h3>
         <ol>
           <li>Select the scanned VST3 in its Patch instrument or effect block, connect the blocks, generate the score, and press <strong>Evaluate</strong>.</li>

@@ -1352,8 +1352,7 @@ mod editor_playback_tests {
                 let host = rustel_runtime::vst::host();
                 host.scan(std::slice::from_ref(&root));
                 host.wait_idle();
-                let source =
-                    "note('c4').vsti('Rustel Fixture Tone').vst('Rustel Fixture', { gain: 0.25 })";
+                let source = "note('c4').vsti('Rustel Fixture Tone', { Gain: 0.75 }).vst('Rustel Fixture', { gain: 0.25 })";
                 prepare_score_plugins(source, &AtomicBool::new(false)).unwrap();
                 let mut session = Session::with_config(
                     SessionConfig::default()

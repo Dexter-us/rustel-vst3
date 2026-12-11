@@ -83,9 +83,9 @@ From the repository root:
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo test --workspace --locked -- --test-threads=1
-cargo build --package rustel-vst3@0.1.29 --release --locked
-Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.29.dll' -Force
-cargo xtask bundle rustel-vst3@0.1.29 --release --locked
+cargo build --package rustel-vst3@0.1.30 --release --locked
+Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.30.dll' -Force
+cargo xtask bundle rustel-vst3@0.1.30 --release --locked
 git clone https://github.com/tzfm/rustel.git rustel-cli-source
 git -C rustel-cli-source checkout $(Get-Content rustel-cli-revision.txt)
 git -C rustel-cli-source apply ..\scripts\windows-cli-pulseaudio.patch
@@ -126,11 +126,19 @@ note("c2 e2 g2")
   .vst("Your effect", { mix: 0.5 })
 ```
 
-Add an effect by chaining `.vst("Effect Name")` after the sound or instrument. Effect controls use the VST's parameter keys with normalized values from 0 to 1. In the score editor, right-click the effect name inside `.vst("...")` to load its available controls and insert one with its default value. The same editor context menu includes Copy, Cut, and Paste.
+VST instruments and effects accept parameter keys with normalized values from 0 to 1:
 
-`vsti()` sends each score note's pitch, velocity, and duration to a VST3 instrument. `vst()` processes the resulting sound through a VST3 audio effect. VST2 plugins are not supported. Hosted plugin phrases are rendered off the audio callback and then repeat with the selected phrase length; plugin changes take effect after **Evaluate** finishes. The scan runs in the bundled helper process, but actual plugin rendering happens inside the DAW process. Only use plugins you trust; a faulty plugin can still crash or hang the DAW during rendering.
+```javascript
+note("c2 e2 g2")
+  .vsti("Your instrument", { cutoff: 0.6 })
+  .vst("Your effect", { mix: 0.5 })
+```
 
-The editor header shows the plugin version, such as **v0.1.29**. Use that label to distinguish this build from older downloads.
+In the score editor, right-click a plugin name inside `.vsti("...")` or `.vst("...")` to load its exposed controls. Choose a control to insert its default value into the call, then edit the value and press **Evaluate**. Parameter names vary by plugin. The same editor context menu includes Copy, Cut, and Paste.
+
+`vsti()` sends each score note's pitch, velocity, and duration to a VST3 instrument, along with any parameter values in its options object. `vst()` processes the resulting sound through a VST3 audio effect. VST2 plugins are not supported. Hosted plugin phrases are rendered off the audio callback and then repeat with the selected phrase length; plugin changes take effect after **Evaluate** finishes. The scan runs in the bundled helper process, but actual plugin rendering happens inside the DAW process. Only use plugins you trust; a faulty plugin can still crash or hang the DAW during rendering.
+
+The editor header shows the plugin version, such as **v0.1.30**. Use that label to distinguish this build from older downloads.
 
 ## Visual patch editor
 
