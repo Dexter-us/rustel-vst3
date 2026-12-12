@@ -456,6 +456,7 @@ fn prepare_host_midi_sound(
 ) -> Result<(ScalarBackend, Vec<Option<OnsetEvent<CompactKabelControls>>>), String> {
     let duration_secs = 1.0;
     let sample_pitch_map = matches!(target, HostedMidiTarget::Sample(_));
+    let sample_pitch_spacing = (sample_rate as usize / 256).max(1);
     let pitches = if sample_pitch_map {
         (0..=127).collect::<Vec<_>>()
     } else {
@@ -464,7 +465,15 @@ fn prepare_host_midi_sound(
     let target_notes = pitches
         .iter()
         .map(|pitch| MidiTargetNote {
-            start: 0,
+            // Sample events intentionally use freq_hz = 0. Stagger their
+            // onsets so the scheduled frame identifies the source MIDI pitch;
+            // this also preserves soundfont zones that cannot be inferred
+            // from a sample's playback rate.
+            start: if sample_pitch_map {
+                usize::from(*pitch) * sample_pitch_spacing
+            } else {
+                0
+            },
             length: sample_rate,
             pitch: *pitch,
             velocity: 1.0,
@@ -514,8 +523,8 @@ fn prepare_host_midi_sound(
     let mut prepared_events = Vec::with_capacity(events.len());
     for event in events {
         let pitch = if sample_pitch_map {
-            let midi_pitch = 69.0 + 12.0 * (f64::from(event.freq_hz) / 440.0).log2();
-            if !midi_pitch.is_finite() || !(0.0..=127.0).contains(&midi_pitch.round()) {
+            let midi_pitch = (event.target_frame as f64 / sample_pitch_spacing as f64).round();
+            if !midi_pitch.is_finite() || !(0.0..=127.0).contains(&midi_pitch) {
                 continue;
             }
             midi_pitch.round() as u8
