@@ -305,12 +305,17 @@ mod tests {
             .expect("send live MIDI packet");
 
         let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline && !bridge.is_connected() {
+        let mut received = None;
+        while Instant::now() < deadline {
+            if let Some(event) = bridge.pop() {
+                received = Some(event);
+                break;
+            }
             thread::sleep(Duration::from_millis(5));
         }
         assert!(bridge.is_connected());
         assert_eq!(
-            bridge.pop(),
+            received,
             Some(LiveMidiEvent::NoteOn {
                 channel: 2,
                 note: 64,
