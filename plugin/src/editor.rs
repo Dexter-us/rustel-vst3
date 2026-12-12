@@ -885,6 +885,9 @@ fn draw_patch_editor(
                 expression: "note(\"c3 e3 g3\")".into(),
             });
         }
+        if ui.button("＋ Host MIDI").clicked() {
+            new_node = Some(PatchNodeKind::HostMidiInput);
+        }
         if ui
             .add_enabled(midi_source_count > 0, egui::Button::new("＋ MIDI VST"))
             .clicked()
@@ -1175,6 +1178,11 @@ fn draw_patch_editor(
             new_node_position = file_ui.patch_add_position.take();
             ui.close_menu();
         }
+        if ui.button("DAW MIDI input").clicked() {
+            new_node = Some(PatchNodeKind::HostMidiInput);
+            new_node_position = file_ui.patch_add_position.take();
+            ui.close_menu();
+        }
         if ui
             .add_enabled(midi_source_count > 0, egui::Button::new("MIDI VST3 source"))
             .clicked()
@@ -1334,6 +1342,9 @@ fn draw_patch_editor(
                                     }
                                     PatchNodeKind::MidiVst { .. } => {
                                         "Drag to move. Double-click to open the MIDI VST editor."
+                                    }
+                                    PatchNodeKind::HostMidiInput => {
+                                        "Drag to move. Connect this input to a Patch instrument to receive MIDI from the DAW."
                                     }
                                     _ => "Drag anywhere across the title bar to move the block.",
                                 });
@@ -1567,6 +1578,13 @@ fn draw_patch_node_fields(
                         .desired_width(PATCH_NODE_WIDTH - 32.0),
                 )
                 .changed();
+        }
+        PatchNodeKind::HostMidiInput => {
+            ui.small("Receives MIDI note events from the DAW host.");
+            ui.small(
+                "Connect directly to an instrument; remove the default Note Pattern cable first.",
+            );
+            ui.small("The DAW sends notes; Rustel routes them to the connected target.");
         }
         PatchNodeKind::MidiVst { plugin, is_effect } => {
             ui.horizontal(|ui| {

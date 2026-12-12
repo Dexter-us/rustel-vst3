@@ -11,8 +11,8 @@ use parking_lot::Mutex;
 use rustel_engine::{
     QUERY_WORKER_STACK_BYTES,
     audio::{
-        AudioBackend, Envelope, InsertSlot, OnsetEvent, OrbitInsert, ScalarBackend, SynthSource,
-        Waveform, zzfx::ZzfxParams,
+        AudioBackend, CompactKabelControls, Envelope, InsertSlot, OnsetEvent, OrbitInsert,
+        ScalarBackend, SynthSource, Waveform, zzfx::ZzfxParams,
     },
 };
 use std::{
@@ -755,6 +755,7 @@ pub struct Engine {
     last_midi_source_frame: Option<usize>,
     live_midi_connected: bool,
     live_midi_notes: [[bool; 128]; 16],
+    host_midi_notes: [[bool; 128]; 16],
     gate: f32,
     midi_gate: f32,
     was_enabled: bool,
@@ -778,6 +779,7 @@ impl Engine {
             last_midi_source_frame: None,
             live_midi_connected: false,
             live_midi_notes: [[false; 128]; 16],
+            host_midi_notes: [[false; 128]; 16],
             gate: 0.0,
             midi_gate: 0.0,
             was_enabled: true,
@@ -876,6 +878,7 @@ impl Engine {
         self.last_midi_source_frame = None;
         self.live_midi_connected = false;
         self.live_midi_notes = [[false; 128]; 16];
+        self.host_midi_notes = [[false; 128]; 16];
         self.gate = 0.0;
         self.midi_gate = 0.0;
         self.was_enabled = self.params.enabled.value();
@@ -883,6 +886,13 @@ impl Engine {
             backend.reset_at(0);
         }
         if let Some(backend) = &mut self.hosted_midi_backend {
+            backend.reset_at(0);
+        }
+        if let Some(backend) = self
+            .plan
+            .as_mut()
+            .and_then(|plan| plan.host_midi_backend.as_mut())
+        {
             backend.reset_at(0);
         }
     }
@@ -898,6 +908,9 @@ impl Engine {
             self.shared
                 .set_active_live_midi_plugin(plan.live_midi_plugin.clone());
             plan.backend.reset_at(self.frame);
+            if let Some(backend) = &mut plan.host_midi_backend {
+                backend.reset_at(self.frame);
+            }
             if let Some(old) = self.plan.as_mut()
                 && let Some(live_vsti) = old.live_vsti.as_mut()
             {
@@ -920,6 +933,7 @@ impl Engine {
             self.last_midi_source_frame = None;
             self.live_midi_connected = false;
             self.live_midi_notes = [[false; 128]; 16];
+            self.host_midi_notes = [[false; 128]; 16];
         }
     }
 
@@ -956,6 +970,24 @@ impl Engine {
                 self.frame,
                 &self.shared.refused,
             );
+            if let Some(plan) = self.plan.as_mut() {
+                let host_backend = if plan.host_midi_backend.is_some() {
+                    &mut plan.host_midi_backend
+                } else {
+                    &mut self.hosted_midi_backend
+                };
+                release_live_midi_notes(
+                    &mut self.host_midi_notes,
+                    host_backend,
+                    plan.live_vsti.as_mut(),
+                    plan.live_csound.as_mut(),
+                    self.frame,
+                    &self.shared.refused,
+                );
+                if let Some(backend) = &mut plan.host_midi_backend {
+                    backend.reset_at(self.frame);
+                }
+            }
             if let Some(live_csound) = self
                 .plan
                 .as_mut()
@@ -1067,6 +1099,7 @@ impl Engine {
             let mut pcm = [0.0_f32; 128];
             let mut midi_pcm = [0.0_f32; 128];
             let mut hosted_midi_pcm = [0.0_f32; 128];
+            let mut host_midi_pcm = [0.0_f32; 128];
             let mut live_vsti_pcm = [0.0_f32; 128];
             let mut live_csound_pcm = [0.0_f32; 128];
             let mut live_vsti_left = [0.0_f32; 64];
@@ -1099,6 +1132,7 @@ impl Engine {
                         live_csound,
                         midi_style,
                         hosted_midi_synth,
+                        None,
                     );
                     if queued {
                         match event {
@@ -1121,43 +1155,89 @@ impl Engine {
                 }
             }
             while let Some(event) = next_event {
-                if event.timing() as usize > block_end {
+                let timing = event.timing() as usize;
+                if timing >= block_end && block_end < count {
+                    break;
+                }
+                if timing >= count {
                     break;
                 }
                 next_event = next_midi_event();
                 let event_frame = self.frame + u64::from(event.timing());
-                match event {
-                    MidiInputEvent::NoteOn {
-                        channel,
-                        note,
-                        velocity,
-                        ..
-                    } if enabled => {
-                        let velocity = if velocity.is_finite() {
-                            velocity.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        if velocity > 0.0 {
-                            if !queue_midi_note(
-                                &mut self.midi_backend,
-                                channel,
-                                note,
-                                velocity,
-                                event_frame,
-                                midi_style,
-                                None,
-                            ) {
-                                self.shared.refused.fetch_add(1, Ordering::Relaxed);
+                let frame_offset = event
+                    .timing()
+                    .saturating_sub(offset as u32)
+                    .min(frames.saturating_sub(1) as u32);
+                let host_midi_input = self.plan.as_ref().is_some_and(|plan| plan.host_midi_input);
+                let queued = if host_midi_input {
+                    let Some(plan) = self.plan.as_mut() else {
+                        continue;
+                    };
+                    route_plan_host_midi_event(
+                        plan,
+                        &mut self.hosted_midi_backend,
+                        event,
+                        enabled,
+                        event_frame,
+                        frame_offset,
+                        midi_style,
+                    )
+                } else {
+                    match event {
+                        MidiInputEvent::NoteOn {
+                            channel,
+                            note,
+                            velocity,
+                            ..
+                        } if enabled => {
+                            let velocity = if velocity.is_finite() {
+                                velocity.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            if velocity > 0.0 {
+                                queue_midi_note(
+                                    &mut self.midi_backend,
+                                    channel,
+                                    note,
+                                    velocity,
+                                    event_frame,
+                                    midi_style,
+                                    None,
+                                )
+                            } else {
+                                queue_midi_release(
+                                    &mut self.midi_backend,
+                                    channel,
+                                    note,
+                                    event_frame,
+                                )
                             }
                         }
-                    }
-                    MidiInputEvent::NoteOn { channel, note, .. }
-                    | MidiInputEvent::NoteOff { channel, note, .. } => {
-                        if !queue_midi_release(&mut self.midi_backend, channel, note, event_frame) {
-                            self.shared.refused.fetch_add(1, Ordering::Relaxed);
+                        MidiInputEvent::NoteOn { channel, note, .. }
+                        | MidiInputEvent::NoteOff { channel, note, .. } => {
+                            queue_midi_release(&mut self.midi_backend, channel, note, event_frame)
                         }
                     }
+                };
+                if host_midi_input && queued {
+                    match event {
+                        MidiInputEvent::NoteOn {
+                            channel,
+                            note,
+                            velocity,
+                            ..
+                        } if enabled && velocity.is_finite() && velocity > 0.0 => {
+                            self.host_midi_notes[channel as usize][note as usize] = true;
+                        }
+                        MidiInputEvent::NoteOn { channel, note, .. }
+                        | MidiInputEvent::NoteOff { channel, note, .. } => {
+                            self.host_midi_notes[channel as usize][note as usize] = false;
+                        }
+                    }
+                }
+                if !queued {
+                    self.shared.refused.fetch_add(1, Ordering::Relaxed);
                 }
             }
             let vsti_submitted = if live_vsti_enabled {
@@ -1259,6 +1339,13 @@ impl Engine {
             if let Some(backend) = &mut self.hosted_midi_backend {
                 backend.process_block(&mut hosted_midi_pcm[..frames * 2], frames);
             }
+            if let Some(backend) = self
+                .plan
+                .as_mut()
+                .and_then(|plan| plan.host_midi_backend.as_mut())
+            {
+                backend.process_block(&mut host_midi_pcm[..frames * 2], frames);
+            }
             if vsti_submitted {
                 if let Some(processor) = self.plan.as_mut().and_then(|plan| plan.live_vsti.as_mut())
                     && processor(LiveVstiCommand::Collect {
@@ -1302,6 +1389,7 @@ impl Engine {
                     let value = pcm[index * 2 + channel.min(1)] * (gain * self.gate)
                         + midi_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
                     let value = value
+                        + host_midi_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate)
                         + hosted_midi_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate)
                         + live_vsti_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate)
                         + live_csound_pcm[index * 2 + channel.min(1)] * (gain * self.midi_gate);
@@ -1332,6 +1420,7 @@ fn route_live_midi_event(
     live_csound: Option<&mut compiler::LiveCsoundProcessor>,
     midi_style: (Waveform, Envelope),
     synth: RustelMidiSynth,
+    template: Option<OnsetEvent<CompactKabelControls>>,
 ) -> bool {
     let mut live_csound = live_csound;
     match event {
@@ -1357,15 +1446,26 @@ fn route_live_midi_event(
                     frame_offset,
                 })
             } else {
-                queue_midi_note(
-                    backend,
-                    channel,
-                    note,
-                    velocity.clamp(0.0, 1.0),
-                    frame,
-                    midi_style,
-                    Some(synth),
-                )
+                if let Some(template) = template {
+                    queue_midi_note_from_template(
+                        backend,
+                        channel,
+                        note,
+                        velocity.clamp(0.0, 1.0),
+                        frame,
+                        template,
+                    )
+                } else {
+                    queue_midi_note(
+                        backend,
+                        channel,
+                        note,
+                        velocity.clamp(0.0, 1.0),
+                        frame,
+                        midi_style,
+                        Some(synth),
+                    )
+                }
             }
         }
         LiveMidiEvent::NoteOn { channel, note, .. } | LiveMidiEvent::NoteOff { channel, note } => {
@@ -1384,6 +1484,75 @@ fn route_live_midi_event(
                 queue_midi_release(backend, channel, note, frame)
             }
         }
+    }
+}
+
+fn route_plan_host_midi_event(
+    plan: &mut PreparedPlan,
+    hosted_backend: &mut Option<ScalarBackend>,
+    event: MidiInputEvent,
+    enabled: bool,
+    frame: u64,
+    frame_offset: u32,
+    midi_style: (Waveform, Envelope),
+) -> bool {
+    let template = match event {
+        MidiInputEvent::NoteOn { note, velocity, .. } if enabled && velocity > 0.0 => plan
+            .host_midi_templates
+            .as_ref()
+            .and_then(|templates| templates.get(usize::from(note)))
+            .copied()
+            .flatten(),
+        _ => None,
+    };
+    if plan.host_midi_backend.is_some()
+        && enabled
+        && let MidiInputEvent::NoteOn { velocity, .. } = event
+        && velocity > 0.0
+        && template.is_none()
+    {
+        return true;
+    }
+    let event = match event {
+        MidiInputEvent::NoteOn {
+            channel,
+            note,
+            velocity,
+            ..
+        } => LiveMidiEvent::NoteOn {
+            channel,
+            note,
+            velocity,
+        },
+        MidiInputEvent::NoteOff { channel, note, .. } => LiveMidiEvent::NoteOff { channel, note },
+    };
+    let synth = plan.hosted_midi_synth;
+    if plan.host_midi_backend.is_some() {
+        route_live_midi_event(
+            event,
+            enabled,
+            frame,
+            frame_offset,
+            &mut plan.host_midi_backend,
+            plan.live_vsti.as_mut(),
+            plan.live_csound.as_mut(),
+            midi_style,
+            synth,
+            template,
+        )
+    } else {
+        route_live_midi_event(
+            event,
+            enabled,
+            frame,
+            frame_offset,
+            hosted_backend,
+            plan.live_vsti.as_mut(),
+            plan.live_csound.as_mut(),
+            midi_style,
+            synth,
+            template,
+        )
     }
 }
 
@@ -1550,6 +1719,30 @@ fn queue_midi_note(
     backend.try_note_prepared(event)
 }
 
+fn queue_midi_note_from_template(
+    backend: &mut Option<ScalarBackend>,
+    channel: u8,
+    note: u8,
+    velocity: f32,
+    frame: u64,
+    mut template: OnsetEvent<CompactKabelControls>,
+) -> bool {
+    let Some(backend) = backend else {
+        return false;
+    };
+    template.onset_frame = frame;
+    template.freq_hz = 440.0 * 2.0_f32.powf((f32::from(note) - 69.0) / 12.0);
+    template.gain = velocity * 0.4;
+    template.duration_secs = f32::INFINITY;
+    template.cut = Some(midi_group(channel, note));
+    if let Some(graph) = &mut template.controls.kabel {
+        graph.start_secs = 0.0;
+        graph.gate_end_secs = f64::INFINITY;
+        graph.end_secs = f64::INFINITY;
+    }
+    backend.try_note_prepared(template)
+}
+
 fn queue_midi_release(
     backend: &mut Option<ScalarBackend>,
     channel: u8,
@@ -1607,6 +1800,36 @@ mod midi_tests {
             released_peak < held_peak * 0.01,
             "MIDI note-off should release the Rustel voice"
         );
+    }
+
+    #[test]
+    fn host_input_template_plays_and_releases_a_rustel_voice() {
+        let mut backend = Some(ScalarBackend::prepared(48_000, 64).expect("prepared backend"));
+        let template = OnsetEvent::new(0, 440.0, 0.4, 1.0);
+        backend
+            .as_mut()
+            .expect("MIDI backend")
+            .prepare_finite_playback(&[template.clone()])
+            .expect("prepare host MIDI template");
+        let template = template.into_prepared();
+        assert!(queue_midi_note_from_template(
+            &mut backend,
+            2,
+            60,
+            1.0,
+            0,
+            template,
+        ));
+        let mut pcm = [0.0_f32; 128];
+        backend
+            .as_mut()
+            .expect("MIDI backend")
+            .process_block(&mut pcm, 64);
+        let peak = pcm
+            .iter()
+            .fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak > 0.001, "host MIDI note should produce audio");
+        assert!(queue_midi_release(&mut backend, 2, 60, 64));
     }
 
     #[test]
@@ -1753,6 +1976,7 @@ mod midi_tests {
             None,
             style,
             RustelMidiSynth::Sine,
+            None,
         ));
         assert!(route_live_midi_event(
             LiveMidiEvent::NoteOff {
@@ -1767,6 +1991,7 @@ mod midi_tests {
             None,
             style,
             RustelMidiSynth::Sine,
+            None,
         ));
         assert_eq!(
             *received.lock(),

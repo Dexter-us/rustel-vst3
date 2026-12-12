@@ -76,6 +76,9 @@ pub struct PreparedPlan {
     pub rendered_phrase: Option<Vec<f32>>,
     pub midi_output_events: Vec<PreparedMidiEvent>,
     pub hosted_midi_synth: RustelMidiSynth,
+    pub host_midi_input: bool,
+    pub host_midi_backend: Option<ScalarBackend>,
+    pub host_midi_templates: Option<Vec<Option<OnsetEvent<CompactKabelControls>>>>,
     pub requires_csound: bool,
     pub rendered_source: Option<&'static str>,
     pub live_midi_plugin: Option<String>,
@@ -265,6 +268,18 @@ fn live_midi_source(source: &str) -> Result<Option<String>, String> {
     Ok(selected)
 }
 
+fn has_host_midi_input(source: &str) -> Result<bool, String> {
+    let count = source
+        .lines()
+        .filter(|line| line.trim() == "// HOST MIDI INPUT")
+        .count();
+    match count {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err("A score can contain only one DAW MIDI input.".into()),
+    }
+}
+
 fn unquote_target_payload(payload: &str) -> &str {
     let Some(quote @ ('"' | '\'')) = payload.chars().next() else {
         return payload;
@@ -432,6 +447,114 @@ fn rustel_midi_source(
         return Err("Generated Rustel MIDI score exceeds the 128 KiB limit.".into());
     }
     Ok(source)
+}
+
+fn prepare_host_midi_sound(
+    target: &HostedMidiTarget,
+    sample_rate: u32,
+    cancelled: &AtomicBool,
+) -> Result<(ScalarBackend, Vec<Option<OnsetEvent<CompactKabelControls>>>), String> {
+    let duration_secs = 1.0;
+    let sample_pitch_map = matches!(target, HostedMidiTarget::Sample(_));
+    let pitches = if sample_pitch_map {
+        (0..=127).collect::<Vec<_>>()
+    } else {
+        vec![60]
+    };
+    let target_notes = pitches
+        .iter()
+        .map(|pitch| MidiTargetNote {
+            start: 0,
+            length: sample_rate,
+            pitch: *pitch,
+            velocity: 1.0,
+        })
+        .collect::<Vec<_>>();
+    let source = rustel_midi_source(target, &target_notes, 1, sample_rate as usize)?;
+    let mut session = Session::with_config(
+        SessionConfig::default()
+            .with_sample_rate(sample_rate)
+            .with_cps(1.0)
+            .with_max_polyphony(pitches.len())
+            .with_horizon(duration_secs),
+    )
+    .map_err(|error| error.to_string())?;
+    session.enable_default_samples_on_demand();
+    if let HostedMidiTarget::Sample(name) | HostedMidiTarget::Wavetable(name) = target
+        && name != "bd"
+    {
+        session
+            .enable_default_samples()
+            .map_err(|error| error.to_string())?;
+        session
+            .prefetch_sounds_checked(std::slice::from_ref(name))
+            .map_err(|error| format!("Could not load Rustel MIDI target '{name}': {error}"))?;
+        let (_, timed_out) = session.wait_for_sample_loads_until(Duration::from_secs(30), || {
+            cancelled.load(Ordering::Relaxed)
+        });
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Score evaluation was cancelled.".into());
+        }
+        if timed_out {
+            return Err(format!(
+                "Timed out loading Rustel MIDI target '{name}'. Check the sample name and network connection."
+            ));
+        }
+    }
+    session
+        .evaluate_cancellable(&source, Language::Strudel, cancelled)
+        .map_err(|error| format!("Could not prepare the Rustel MIDI target: {error}"))?;
+    session.retime(0.0, 1.0, 0.0);
+    let events = session
+        .schedule_audio_through(0.0, duration_secs, sample_rate)
+        .map_err(|error| format!("Could not schedule the Rustel MIDI target: {error}"))?;
+    if events.is_empty() {
+        return Err("Rustel MIDI target did not produce an instrument event.".into());
+    }
+    let mut prepared_events = Vec::with_capacity(events.len());
+    for event in events {
+        let pitch = if sample_pitch_map {
+            let midi_pitch = 69.0 + 12.0 * (f64::from(event.freq_hz) / 440.0).log2();
+            if !midi_pitch.is_finite() || !(0.0..=127.0).contains(&midi_pitch.round()) {
+                continue;
+            }
+            midi_pitch.round() as u8
+        } else {
+            60
+        };
+        let mut template = OnsetEvent::new(0, event.freq_hz, event.gain, f32::INFINITY)
+            .with_controls(event.controls.clone());
+        template.onset_lead = event.onset_lead;
+        template.sample = event.sample;
+        template.wavetable = event.wavetable;
+        template.synth = event.synth;
+        template.cut = event.cut;
+        prepared_events.push((pitch, template));
+    }
+    if prepared_events.is_empty() {
+        return Err("Rustel MIDI target did not produce any playable note templates.".into());
+    }
+    let onsets = prepared_events
+        .iter()
+        .map(|(_, event)| event.clone())
+        .collect::<Vec<_>>();
+    let mut backend = ScalarBackend::prepared(sample_rate, 64)?;
+    backend.prepare_finite_playback(&onsets)?;
+    let mut templates = vec![None; 128];
+    if sample_pitch_map {
+        for (pitch, event) in prepared_events {
+            templates[usize::from(pitch)] = Some(event.into_prepared());
+        }
+    } else {
+        let template = prepared_events
+            .into_iter()
+            .next()
+            .expect("at least one template")
+            .1
+            .into_prepared();
+        templates.fill(Some(template));
+    }
+    Ok((backend, templates))
 }
 
 fn js_string_literal(value: &str) -> String {
@@ -1005,19 +1128,178 @@ pub fn compile_with_language(
         return Err("Score exceeds the 128 KiB limit.".into());
     }
     let live_source = live_midi_source(source)?;
+    let host_midi_input = has_host_midi_input(source)?;
     let midi_target = midi_target(source)?;
     let csound_routes = csound_midi_routes(source)?;
+    if host_midi_input && live_source.is_some() {
+        return Err(
+            "A Patch can use either DAW MIDI input or a live MIDI VST source, not both.".into(),
+        );
+    }
     if !csound_routes.is_empty() && midi_target.is_some() {
         return Err(
             "Use either one 'MIDI target' or multiple 'MIDI route' lines, not both.".into(),
         );
     }
-    if !csound_routes.is_empty() && live_source.is_none() {
-        return Err("Csound channel routes need a live MIDI VST3 source.".into());
+    if !csound_routes.is_empty() && live_source.is_none() && !host_midi_input {
+        return Err("Csound channel routes need a live MIDI VST3 source or DAW MIDI input.".into());
     }
     let uses_vst = !score_vst_names(source, language).is_empty();
-    if (midi_target.is_some() || !csound_routes.is_empty()) && !uses_vst && live_source.is_none() {
-        return Err("A MIDI target needs a hosted VST3 MIDI source in the score.".into());
+    if (midi_target.is_some() || !csound_routes.is_empty())
+        && !uses_vst
+        && live_source.is_none()
+        && !host_midi_input
+    {
+        return Err("A MIDI target needs a hosted VST3 MIDI source or DAW MIDI input.".into());
+    }
+    if host_midi_input {
+        let period_beats = f64::from(cycles * beats_per_cycle);
+        if !period_beats.is_finite()
+            || period_beats <= 0.0
+            || !bpm.is_finite()
+            || bpm <= 0.0
+            || !(8_000..=192_000).contains(&sample_rate)
+        {
+            return Err(
+                "DAW MIDI routing needs a valid tempo, phrase length, and sample rate.".into(),
+            );
+        }
+        if csound_routes.is_empty() && midi_target.is_none() {
+            return Err(
+                "Connect the DAW MIDI input to a Patch instrument before generating.".into(),
+            );
+        }
+        let mut vst_editors = Vec::new();
+        let mut host_midi_backend = None;
+        let mut host_midi_templates = None;
+        let (synth, live_vsti, live_csound, rendered_source, diagnostics) = if !csound_routes
+            .is_empty()
+        {
+            if !allow_csound {
+                return Err("Enable Csound support before routing DAW MIDI to Csound.".into());
+            }
+            let live_csound = crate::live_csound::prepare_routes(
+                &csound_routes,
+                source,
+                orchestra_root,
+                sample_rate,
+                cancelled,
+            )?;
+            let routes = csound_routes
+                .iter()
+                .map(|route| {
+                    format!(
+                        "ch {} → {}",
+                        route.channel.unwrap_or_default(),
+                        route.target
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                RustelMidiSynth::Sine,
+                None,
+                Some(live_csound),
+                "DAW MIDI → Csound",
+                format!(
+                    "DAW MIDI input is ready. Csound routes: {routes}. Unmapped channels are ignored."
+                ),
+            )
+        } else {
+            match midi_target.expect("validated host MIDI target") {
+                HostedMidiTarget::Rustel(synth) => (
+                    synth,
+                    None,
+                    None,
+                    "DAW MIDI → Rustel synth",
+                    "DAW MIDI input is ready. Send notes from your host.".into(),
+                ),
+                HostedMidiTarget::Vsti(target_name) => {
+                    crate::portable_vst::configure(vst3_folders, cancelled)?;
+                    let (live_vsti, editor) =
+                        prepare_live_vsti_target(&target_name, sample_rate, cancelled)?;
+                    vst_editors.push(editor);
+                    (
+                        RustelMidiSynth::Sine,
+                        Some(live_vsti),
+                        None,
+                        "DAW MIDI → VST3 instrument",
+                        format!("DAW MIDI input is ready for VST3 instrument {target_name}."),
+                    )
+                }
+                HostedMidiTarget::Csound(target_name) => {
+                    if !allow_csound {
+                        return Err(
+                            "Enable Csound support before routing DAW MIDI to Csound.".into()
+                        );
+                    }
+                    let live_csound = crate::live_csound::prepare(
+                        &target_name,
+                        source,
+                        orchestra_root,
+                        sample_rate,
+                        cancelled,
+                    )?;
+                    (
+                        RustelMidiSynth::Sine,
+                        None,
+                        Some(live_csound),
+                        "DAW MIDI → Csound",
+                        format!("DAW MIDI input is ready for Csound instrument {target_name}."),
+                    )
+                }
+                target @ (HostedMidiTarget::Sample(_)
+                | HostedMidiTarget::Wavetable(_)
+                | HostedMidiTarget::Graph(_)) => {
+                    let (backend, templates) =
+                        prepare_host_midi_sound(&target, sample_rate, cancelled)?;
+                    host_midi_backend = Some(backend);
+                    host_midi_templates = Some(templates);
+                    let (rendered_source, description) = match target {
+                        HostedMidiTarget::Sample(name) => (
+                            "DAW MIDI → Rustel sample",
+                            format!("DAW MIDI input is ready for Rustel sample {name}."),
+                        ),
+                        HostedMidiTarget::Wavetable(name) => (
+                            "DAW MIDI → Rustel wavetable",
+                            format!("DAW MIDI input is ready for Rustel wavetable {name}."),
+                        ),
+                        HostedMidiTarget::Graph(_) => (
+                            "DAW MIDI → KabelSalat graph",
+                            "DAW MIDI input is ready for the KabelSalat instrument.".into(),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    (
+                        RustelMidiSynth::Sine,
+                        None,
+                        None,
+                        rendered_source,
+                        description,
+                    )
+                }
+            }
+        };
+        return Ok(Box::new(PreparedPlan {
+            backend: ScalarBackend::prepared(sample_rate, 64)?,
+            notes: Vec::new(),
+            rendered_phrase: None,
+            midi_output_events: Vec::new(),
+            hosted_midi_synth: synth,
+            host_midi_input: true,
+            host_midi_backend,
+            host_midi_templates,
+            requires_csound: live_csound.is_some(),
+            rendered_source: Some(rendered_source),
+            live_midi_plugin: None,
+            live_vsti,
+            live_csound,
+            vst_editors,
+            period_beats,
+            rendered_bpm: bpm,
+            sample_rate,
+            diagnostics,
+        }));
     }
     if let Some(source_name) = live_source {
         let period_beats = f64::from(cycles * beats_per_cycle);
@@ -1104,6 +1386,9 @@ pub fn compile_with_language(
             rendered_phrase: None,
             midi_output_events: Vec::new(),
             hosted_midi_synth: synth,
+            host_midi_input: false,
+            host_midi_backend: None,
+            host_midi_templates: None,
             requires_csound: live_csound.is_some(),
             rendered_source: Some(if live_csound.is_some() {
                 "Free-running MIDI VST3 + Csound"
@@ -1332,6 +1617,9 @@ pub fn compile_with_language(
                 Some(HostedMidiTarget::Rustel(synth)) => *synth,
                 _ => RustelMidiSynth::Sine,
             },
+            host_midi_input: false,
+            host_midi_backend: None,
+            host_midi_templates: None,
             requires_csound,
             rendered_source: Some(match midi_target.as_ref() {
                 Some(HostedMidiTarget::Csound(_)) => "VST3 + Csound MIDI phrase",
@@ -1417,6 +1705,9 @@ pub fn compile_with_language(
         rendered_phrase: None,
         midi_output_events: Vec::new(),
         hosted_midi_synth: RustelMidiSynth::Sine,
+        host_midi_input: false,
+        host_midi_backend: None,
+        host_midi_templates: None,
         requires_csound: false,
         rendered_source: None,
         live_midi_plugin: None,
@@ -1530,6 +1821,27 @@ mod midi_routing_tests {
     use super::*;
     use rustel_engine::QUERY_WORKER_STACK_BYTES;
 
+    fn compile_on_worker(source: &'static str) -> Result<Box<PreparedPlan>, String> {
+        std::thread::Builder::new()
+            .stack_size(QUERY_WORKER_STACK_BYTES)
+            .spawn(move || {
+                compile(
+                    source,
+                    48_000,
+                    120.0,
+                    2,
+                    4,
+                    false,
+                    "",
+                    "",
+                    &AtomicBool::new(false),
+                )
+            })
+            .expect("compiler test worker")
+            .join()
+            .expect("compiler test thread")
+    }
+
     #[test]
     fn parses_explicit_midi_targets() {
         assert_eq!(
@@ -1608,6 +1920,67 @@ mod midi_routing_tests {
             .is_err()
         );
         assert!(live_midi_source("// LIVE MIDI SOURCE: not-json").is_err());
+    }
+
+    #[test]
+    fn parses_a_single_daw_midi_input_marker() {
+        assert!(has_host_midi_input("// HOST MIDI INPUT").expect("marker parses"));
+        assert!(
+            has_host_midi_input("// HOST MIDI INPUT\n// HOST MIDI INPUT").is_err(),
+            "duplicate host MIDI input markers should be rejected"
+        );
+        assert!(!has_host_midi_input("$: note('c4')").expect("no marker parses"));
+    }
+
+    #[test]
+    fn daw_midi_input_builds_a_live_rustel_synth_plan() {
+        let plan = compile_on_worker("// HOST MIDI INPUT\n// MIDI target: rustel \"triangle\"")
+            .expect("DAW MIDI input plan");
+        assert!(plan.host_midi_input);
+        assert!(plan.rendered_phrase.is_none());
+        assert_eq!(plan.hosted_midi_synth, RustelMidiSynth::Triangle);
+        assert_eq!(plan.rendered_source, Some("DAW MIDI → Rustel synth"));
+    }
+
+    #[test]
+    fn daw_midi_input_prepares_a_live_rustel_sample_template() {
+        let plan = compile_on_worker("// HOST MIDI INPUT\n// MIDI target: sample \"bd\"")
+            .expect("DAW MIDI sample plan");
+        assert!(plan.host_midi_input);
+        assert!(plan.host_midi_backend.is_some());
+        let templates = plan
+            .host_midi_templates
+            .as_ref()
+            .expect("MIDI sample templates");
+        let low = templates[36].as_ref().expect("low sample note");
+        let high = templates[60].as_ref().expect("high sample note");
+        assert!(low.sample.is_some());
+        assert!(high.sample.is_some());
+        assert_ne!(
+            low.sample.as_ref().map(|sample| sample.playback_rate),
+            high.sample.as_ref().map(|sample| sample.playback_rate),
+            "sample templates should preserve MIDI pitch"
+        );
+    }
+
+    #[test]
+    fn daw_midi_input_prepares_a_live_kabelsalat_template() {
+        let plan = compile_on_worker(
+            "// HOST MIDI INPUT\n// MIDI target: graph sine(sFreq).mul(0.2).out()",
+        )
+        .expect("DAW MIDI graph plan");
+        assert!(plan.host_midi_input);
+        assert!(plan.host_midi_backend.is_some());
+        assert!(
+            plan.host_midi_templates
+                .as_ref()
+                .and_then(|templates| templates.get(60))
+                .is_some_and(|template| {
+                    template
+                        .as_ref()
+                        .is_some_and(|template| template.controls.kabel.is_some())
+                })
+        );
     }
 
     #[test]

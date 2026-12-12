@@ -102,6 +102,7 @@ pub enum PatchNodeKind {
         plugin: String,
         is_effect: bool,
     },
+    HostMidiInput,
     Instrument {
         instrument: InstrumentKind,
         value: String,
@@ -124,6 +125,7 @@ impl PatchNodeKind {
         match self {
             Self::NotePattern { .. } => "Note pattern",
             Self::MidiVst { .. } => "MIDI VST3 source",
+            Self::HostMidiInput => "DAW MIDI input",
             Self::Instrument { instrument, .. } => instrument.label(),
             Self::Expression {
                 signal: ExpressionSignal::Midi,
@@ -142,6 +144,7 @@ impl PatchNodeKind {
         match self {
             Self::NotePattern { .. } => None,
             Self::MidiVst { .. } => Some(PortKind::Midi),
+            Self::HostMidiInput => None,
             Self::Instrument { .. } => Some(PortKind::Midi),
             Self::Expression { signal, .. } => Some(signal.port_kind()),
             Self::VstEffect { .. } => Some(PortKind::Audio),
@@ -151,7 +154,9 @@ impl PatchNodeKind {
 
     pub fn output_kind(&self) -> Option<PortKind> {
         match self {
-            Self::NotePattern { .. } | Self::MidiVst { .. } => Some(PortKind::Midi),
+            Self::NotePattern { .. } | Self::MidiVst { .. } | Self::HostMidiInput => {
+                Some(PortKind::Midi)
+            }
             Self::Instrument { .. } | Self::VstEffect { .. } => Some(PortKind::Audio),
             Self::Output => None,
             Self::Expression { signal, .. } => Some(signal.port_kind()),
@@ -161,7 +166,7 @@ impl PatchNodeKind {
     fn requires_input(&self) -> bool {
         !matches!(
             self,
-            Self::NotePattern { .. } | Self::MidiVst { .. } | Self::Output
+            Self::NotePattern { .. } | Self::MidiVst { .. } | Self::HostMidiInput | Self::Output
         )
     }
 
@@ -462,14 +467,19 @@ impl PatchGraph {
                 ));
             }
         }
-        let midi_generators = self
+        let midi_sources = self
             .nodes
             .iter()
-            .filter(|node| matches!(node.kind, PatchNodeKind::MidiVst { .. }))
+            .filter(|node| {
+                matches!(
+                    node.kind,
+                    PatchNodeKind::MidiVst { .. } | PatchNodeKind::HostMidiInput
+                )
+            })
             .count();
-        if midi_generators > 1 {
+        if midi_sources > 1 {
             return Err(
-                "This plugin currently routes one hosted MIDI source per score. Keep one MIDI VST3 source in the patch."
+                "This plugin currently routes one MIDI source per Patch. Keep one MIDI VST3 or DAW MIDI source."
                     .into(),
             );
         }
@@ -498,6 +508,7 @@ impl PatchGraph {
         let mut midi_target = None;
         let mut midi_routes = Vec::new();
         let mut live_midi_source = None;
+        let mut host_midi_input = false;
         for wire in self
             .connections
             .iter()
@@ -536,6 +547,7 @@ impl PatchGraph {
                 }
                 live_midi_source.get_or_insert(source);
             }
+            host_midi_input |= branch.host_midi_input;
             branches.push(branch.code);
         }
         if !midi_routes.is_empty() && midi_target.is_some() {
@@ -547,6 +559,12 @@ impl PatchGraph {
         if live_midi_source.is_some() && branches.iter().any(|code| !code.trim().is_empty()) {
             return Err(
                 "A free-running MIDI Patch cannot mix in note-pattern audio branches.".into(),
+            );
+        }
+        if host_midi_input && branches.iter().any(|code| !code.trim().is_empty()) {
+            return Err(
+                "A DAW MIDI Patch cannot mix with note-pattern audio branches. Connect the MIDI input to one instrument."
+                    .into(),
             );
         }
         branches.retain(|code| !code.trim().is_empty());
@@ -563,6 +581,9 @@ impl PatchGraph {
                 "// LIVE MIDI SOURCE: {}",
                 js_string_literal(&source)
             ));
+        }
+        if host_midi_input {
+            lines.push("// HOST MIDI INPUT".into());
         }
         if !midi_routes.is_empty() {
             midi_routes.sort_by_key(|(channel, target)| (*channel, target.clone()));
@@ -707,6 +728,7 @@ impl PatchGraph {
                 midi_routes: Vec::new(),
                 hosted_midi_source: false,
                 live_midi_source: None,
+                host_midi_input: false,
             },
             PatchNodeKind::MidiVst { plugin, is_effect } => {
                 let Some(input_wire) = incoming else {
@@ -718,11 +740,18 @@ impl PatchGraph {
                         midi_routes: Vec::new(),
                         hosted_midi_source: true,
                         live_midi_source: Some(plugin.clone()),
+                        host_midi_input: false,
                     });
                 };
                 let input = self.render_node(input_wire.source, visiting)?;
                 if input.signal != PortKind::Midi {
                     return Err("A MIDI VST source needs a MIDI input.".into());
+                }
+                if input.host_midi_input {
+                    return Err(
+                        "DAW MIDI input must connect directly to an instrument; live MIDI VST processing is not supported on this route."
+                            .into(),
+                    );
                 }
                 let method = if *is_effect { "vst" } else { "vsti" };
                 GeneratedExpression {
@@ -732,8 +761,18 @@ impl PatchGraph {
                     midi_routes: input.midi_routes,
                     hosted_midi_source: true,
                     live_midi_source: None,
+                    host_midi_input: false,
                 }
             }
+            PatchNodeKind::HostMidiInput => GeneratedExpression {
+                code: String::new(),
+                signal: PortKind::Midi,
+                midi_target: None,
+                midi_routes: Vec::new(),
+                hosted_midi_source: true,
+                live_midi_source: None,
+                host_midi_input: true,
+            },
             PatchNodeKind::Instrument {
                 instrument, value, ..
             } => {
@@ -747,14 +786,17 @@ impl PatchGraph {
                             "Only one MIDI source can feed an instrument in this patch.".into()
                         );
                     }
-                    if node.midi_channel.is_some() && input.live_midi_source.is_none() {
+                    if node.midi_channel.is_some()
+                        && input.live_midi_source.is_none()
+                        && !input.host_midi_input
+                    {
                         return Err(
-                            "Live MIDI channel routing requires an unconnected, free-running MIDI VST3 source."
+                            "MIDI channel routing requires a DAW MIDI input or an unconnected, free-running MIDI VST3 source."
                                 .into(),
                         );
                     }
                     let midi_channel = if *instrument == InstrumentKind::Csound
-                        && input.live_midi_source.is_some()
+                        && (input.live_midi_source.is_some() || input.host_midi_input)
                     {
                         node.midi_channel
                     } else {
@@ -772,6 +814,7 @@ impl PatchGraph {
                         midi_routes,
                         hosted_midi_source: true,
                         live_midi_source: input.live_midi_source,
+                        host_midi_input: input.host_midi_input,
                     }
                 } else {
                     let code = match instrument {
@@ -799,6 +842,7 @@ impl PatchGraph {
                         midi_routes: Vec::new(),
                         hosted_midi_source: false,
                         live_midi_source: None,
+                        host_midi_input: false,
                     }
                 }
             }
@@ -810,6 +854,12 @@ impl PatchGraph {
                         "This expression requires a {} input.",
                         port.label()
                     ));
+                }
+                if input.host_midi_input && port == PortKind::Midi {
+                    return Err(
+                        "DAW MIDI input must connect directly to an instrument; score modifiers do not transform live host MIDI."
+                            .into(),
+                    );
                 }
                 if (input.midi_target.is_some() || !input.midi_routes.is_empty())
                     && port == PortKind::Audio
@@ -823,6 +873,7 @@ impl PatchGraph {
                     midi_routes: input.midi_routes,
                     hosted_midi_source: input.hosted_midi_source,
                     live_midi_source: input.live_midi_source,
+                    host_midi_input: input.host_midi_input,
                 }
             }
             PatchNodeKind::VstEffect { plugin, parameters } => {
@@ -846,6 +897,7 @@ impl PatchGraph {
                     midi_routes: Vec::new(),
                     hosted_midi_source: false,
                     live_midi_source: None,
+                    host_midi_input: false,
                 }
             }
             PatchNodeKind::Output => {
@@ -906,12 +958,14 @@ struct GeneratedExpression {
     midi_routes: Vec<(u8, String)>,
     hosted_midi_source: bool,
     live_midi_source: Option<String>,
+    host_midi_input: bool,
 }
 
 fn validate_node_text(kind: &PatchNodeKind) -> Result<(), String> {
     let mut values: Vec<&str> = match kind {
         PatchNodeKind::NotePattern { expression } => vec![expression],
         PatchNodeKind::MidiVst { plugin, .. } => vec![plugin],
+        PatchNodeKind::HostMidiInput => Vec::new(),
         PatchNodeKind::Instrument { value, .. } => vec![value],
         PatchNodeKind::Expression { suffix, .. } => vec![suffix],
         PatchNodeKind::VstEffect { plugin, parameters } => vec![plugin, parameters],
@@ -1643,6 +1697,56 @@ mod tests {
                 "missing target {expected_target} in {code}"
             );
             assert!(code.contains(".vsti(\"MIDI Generator\")"));
+        }
+    }
+
+    #[test]
+    fn daw_midi_input_can_target_every_supported_instrument_family() {
+        let targets = [
+            (InstrumentKind::RustelSynth, "sine", "rustel \"sine\""),
+            (InstrumentKind::Sample, "bd", "sample \"bd\""),
+            (InstrumentKind::Wavetable, "wt_x", "wavetable \"wt_x\""),
+            (
+                InstrumentKind::Graph,
+                "sine(sFreq).mul(0.2).out()",
+                "graph sine(sFreq).mul(0.2).out()",
+            ),
+            (InstrumentKind::Csound, "triangle", "csound \"triangle\""),
+            (InstrumentKind::Vsti, "Soft Keys", "vsti \"Soft Keys\""),
+        ];
+        for (instrument, value, expected_target) in targets {
+            let mut graph = PatchGraph::default();
+            graph.nodes.clear();
+            graph.connections.clear();
+            let host_input = graph
+                .add_node(PatchNodeKind::HostMidiInput, [20.0, 24.0])
+                .expect("DAW MIDI input");
+            let target = graph
+                .add_node(
+                    PatchNodeKind::Instrument {
+                        instrument,
+                        value: value.into(),
+                        orc_file: None,
+                    },
+                    [260.0, 24.0],
+                )
+                .expect("instrument");
+            let output = graph
+                .add_node(PatchNodeKind::Output, [500.0, 24.0])
+                .expect("output");
+            graph.connect(host_input, target).expect("MIDI input cable");
+            graph.connect(target, output).expect("audio output cable");
+            let code = graph
+                .generate_code_with_orchestra_root("")
+                .expect("DAW MIDI route generates");
+            assert!(
+                code.contains("// HOST MIDI INPUT"),
+                "missing host input in {code}"
+            );
+            assert!(
+                code.contains(&format!("// MIDI target: {expected_target}")),
+                "missing target {expected_target} in {code}"
+            );
         }
     }
 

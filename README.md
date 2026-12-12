@@ -83,9 +83,9 @@ From the repository root:
 cargo fmt --all -- --check
 cargo check --workspace --locked
 cargo test --workspace --locked -- --test-threads=1
-cargo build --package rustel-vst3@0.1.30 --release --locked
-Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.30.dll' -Force
-cargo xtask bundle rustel-vst3@0.1.30 --release --locked
+cargo build --package rustel-vst3@0.1.31 --release --locked
+Copy-Item target/release/rustel_vst3.dll 'target/release/rustel_vst3@0.1.31.dll' -Force
+cargo xtask bundle rustel-vst3@0.1.31 --release --locked
 git clone https://github.com/tzfm/rustel.git rustel-cli-source
 git -C rustel-cli-source checkout $(Get-Content rustel-cli-revision.txt)
 git -C rustel-cli-source apply ..\scripts\windows-cli-pulseaudio.patch
@@ -156,7 +156,7 @@ In the score editor, right-click a plugin name inside `.vsti("...")` or `.vst(".
 
 `vsti()` sends each score note's pitch, velocity, and duration to a VST3 instrument, along with any parameter values in its options object. `vst()` processes the resulting sound through a VST3 audio effect. VST2 plugins are not supported. Hosted plugin phrases are rendered off the audio callback and then repeat with the selected phrase length; plugin changes take effect after **Evaluate** finishes. The scan runs in the bundled helper process, but actual plugin rendering happens inside the DAW process. Only use plugins you trust; a faulty plugin can still crash or hang the DAW during rendering.
 
-The editor header shows the plugin version, such as **v0.1.30**. Use that label to distinguish this build from older downloads.
+The editor header shows the plugin version, such as **v0.1.31**. Use that label to distinguish this build from older downloads.
 
 ## Visual patch editor
 
