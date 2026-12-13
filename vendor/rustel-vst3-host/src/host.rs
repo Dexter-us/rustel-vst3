@@ -802,6 +802,11 @@ struct State {
     /// The bundles with their plugins by name, each with the stamp of its
     /// files at that time: from the cache, from the scan or from a load.
     scanned: HashMap<PathBuf, cache::Stamp>,
+    /// Bundle paths the owning app asked the host to skip during discovery.
+    excluded_bundles: HashSet<String>,
+    /// Bundles explicitly requested for a fresh scan, even when all their
+    /// known plugin entries are currently loaded.
+    forced_rescans: HashSet<PathBuf>,
     scan: Scan,
 }
 
@@ -940,7 +945,19 @@ fn name_in_test(bundle: &Path, class: Option<&str>) -> String {
     }
 }
 
+fn bundle_path_key(bundle: &Path) -> String {
+    let canonical = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+    canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
 impl State {
+    fn bundle_is_excluded(&self, bundle: &Path) -> bool {
+        self.excluded_bundles.contains(&bundle_path_key(bundle))
+    }
+
     /// The bundles a scan reads: in a folder, with no plugin names for the
     /// files they have now, and not in a load.
     fn unscanned(&self) -> Vec<PathBuf> {
@@ -951,6 +968,19 @@ impl State {
                 && !self.scanned.contains_key(&entry.bundle);
             if waits && !bundles.contains(&entry.bundle) {
                 bundles.push(entry.bundle.clone());
+            }
+        }
+        for bundle in &self.forced_rescans {
+            let present = self
+                .entries
+                .iter()
+                .any(|entry| entry.present && entry.bundle == *bundle);
+            if present
+                && !self.scanned.contains_key(bundle)
+                && !self.bundle_is_excluded(bundle)
+                && !bundles.contains(bundle)
+            {
+                bundles.push(bundle.clone());
             }
         }
         bundles
@@ -1861,6 +1891,25 @@ impl Host {
         locked(&self.shared.state)
     }
 
+    /// Sets bundle paths that discovery must ignore. Exclusions are applied
+    /// to folder reads, scan scheduling, and the visible plugin list.
+    pub fn set_excluded_bundles(&self, bundles: &[PathBuf]) {
+        let excluded = bundles
+            .iter()
+            .map(|path| bundle_path_key(path))
+            .collect::<HashSet<_>>();
+        let mut state = self.state();
+        state.excluded_bundles = excluded.clone();
+        state
+            .forced_rescans
+            .retain(|bundle| !excluded.contains(&bundle_path_key(bundle)));
+        for entry in &mut state.entries {
+            if excluded.contains(&bundle_path_key(&entry.bundle)) {
+                entry.present = false;
+            }
+        }
+    }
+
     /// Puts a job in the line of the plugin thread. The receiver gets a
     /// value when the job is done. After [`Host::shutdown`] the job does
     /// not run, and the receiver reads as disconnected.
@@ -2253,7 +2302,11 @@ impl Host {
         let mut state = self.state();
         state.scans += 1;
         self.enqueue(move || {
-            let bundles = scan::find_bundles(&folders);
+            let excluded = host.state().excluded_bundles.clone();
+            let bundles = scan::find_bundles(&folders)
+                .into_iter()
+                .filter(|bundle| !excluded.contains(&bundle_path_key(bundle)))
+                .collect::<Vec<_>>();
             let stamps: Vec<_> = bundles.iter().map(|bundle| cache::stamp(bundle)).collect();
             let file = {
                 let state = host.state();
@@ -2285,8 +2338,56 @@ impl Host {
         });
     }
 
+    /// Forces a fresh scan of one known bundle while reusing the saved scan
+    /// results for every other bundle.
+    pub fn rescan_bundle(&self, bundle: &Path, folders: &[PathBuf]) {
+        let bundle = std::fs::canonicalize(bundle).unwrap_or_else(|_| bundle.to_path_buf());
+        let bundle_key = bundle_path_key(&bundle);
+        let folders = folders.to_vec();
+        let host = self.clone();
+        let mut state = self.state();
+        state.scans += 1;
+        self.enqueue(move || {
+            let cache_file = {
+                let state = host.state();
+                (!state.cache_read)
+                    .then(|| {
+                        state
+                            .preset_root
+                            .as_ref()
+                            .map(|root| root.join(cache::FILE_NAME))
+                    })
+                    .flatten()
+            };
+            let cached = cache_file.map(|file| Cache::read(&file));
+            {
+                let mut state = host.state();
+                if !state.cache_read {
+                    state.cache = cached.unwrap_or_default();
+                    state.cache_read = true;
+                }
+                let target = state
+                    .entries
+                    .iter()
+                    .find(|entry| bundle_path_key(&entry.bundle) == bundle_key)
+                    .map(|entry| entry.bundle.clone())
+                    .unwrap_or(bundle);
+                if !state.bundle_is_excluded(&target) {
+                    state.cache.forget(&target);
+                    state.scanned.remove(&target);
+                    state.forced_rescans.insert(target);
+                }
+            }
+            host.finish_scan(&folders);
+        });
+    }
+
     fn finish_scan(&self, folders: &[PathBuf]) {
-        let bundles = scan::find_bundles(folders);
+        let excluded = self.state().excluded_bundles.clone();
+        let bundles = scan::find_bundles(folders)
+            .into_iter()
+            .filter(|bundle| !excluded.contains(&bundle_path_key(bundle)))
+            .collect::<Vec<_>>();
         // The cache file and the stamps are reads of the disk, so they run
         // with no lock.
         let file = {
@@ -2448,6 +2549,7 @@ impl Host {
             };
             let mut state = self.state();
             state.scan.done += 1;
+            state.forced_rescans.remove(&bundle);
             let stored = match read {
                 Ok(plugins) => {
                     state.scanned.insert(bundle.clone(), stamp);
@@ -2531,7 +2633,7 @@ impl Host {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, entry)| entry.present)
+            .filter(|(_, entry)| entry.present && !state.bundle_is_excluded(&entry.bundle))
             .map(|(row, entry)| {
                 let plugin = match &entry.stage {
                     Stage::Ready(plugin) => Some(plugin),
