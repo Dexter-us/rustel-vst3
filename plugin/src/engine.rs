@@ -148,7 +148,9 @@ struct MidiHostStartupStatus {
 pub struct Shared {
     pub status: Mutex<String>,
     pub vst_plugins: Mutex<Vec<VstPluginEntry>>,
+    pub vst_blacklisted_bundles: Mutex<Vec<PathBuf>>,
     pub vst_plugins_message: Mutex<String>,
+    pub vst_bundle_rescan_request: Mutex<Option<PathBuf>>,
     pub vst_sort: Mutex<VstSort>,
     pub vst_parameter_request: Mutex<Option<String>>,
     pub vst_parameter_state: Mutex<VstParameterState>,
@@ -190,10 +192,15 @@ impl Shared {
             Ok(bridge) => (Some(bridge), None),
             Err(error) => (None, Some(error)),
         };
+        let blacklisted_bundles = VstCatalog::load()
+            .map(|catalog| catalog.blacklisted_bundles())
+            .unwrap_or_default();
         Self {
             status: Mutex::new("Waiting for the DAW to initialize audio.".into()),
             vst_plugins: Mutex::new(Vec::new()),
+            vst_blacklisted_bundles: Mutex::new(blacklisted_bundles),
             vst_plugins_message: Mutex::new("Loading saved VST3 scan results on startup…".into()),
+            vst_bundle_rescan_request: Mutex::new(None),
             vst_sort: Mutex::new(VstSort::Name),
             vst_parameter_request: Mutex::new(None),
             vst_parameter_state: Mutex::new(VstParameterState::default()),
@@ -237,6 +244,14 @@ impl Shared {
         self.scan_vst_plugins.store(true, Ordering::Release);
         *self.vst_plugins_message.lock() =
             "Refreshing plugin folders; successful scans will be reused…".into();
+    }
+
+    pub fn request_vst_bundle_rescan(&self, plugin: &VstPluginEntry) {
+        *self.vst_bundle_rescan_request.lock() = Some(plugin.bundle.clone());
+        self.repair_vst_plugins.store(false, Ordering::Release);
+        self.scan_vst_plugins.store(true, Ordering::Release);
+        *self.vst_plugins_message.lock() =
+            format!("Preparing a fresh scan for {} only…", plugin.name);
     }
 
     pub fn request_vst_parameters(&self, plugin: &str) {
@@ -2073,8 +2088,8 @@ mod rendered_phrase_tests {
 
 #[cfg(test)]
 mod startup_scan_tests {
-    use super::Shared;
-    use std::sync::atomic::Ordering;
+    use super::{Shared, VstPluginEntry};
+    use std::{path::PathBuf, sync::atomic::Ordering};
 
     #[test]
     fn plugin_startup_requests_a_vst_scan() {
@@ -2102,6 +2117,36 @@ mod startup_scan_tests {
                 .lock()
                 .contains("successful scans will be reused")
         );
+    }
+
+    #[test]
+    fn targeted_rescan_queues_only_the_selected_bundle() {
+        let shared = Shared::new();
+        shared.scan_vst_plugins.store(false, Ordering::Release);
+        let plugin = VstPluginEntry {
+            key: "fixture".into(),
+            name: "Fixture Instrument".into(),
+            bundle: PathBuf::from("plugins/fixture.vst3"),
+            vendor: "Fixture".into(),
+            categories: "Instrument|Synth".into(),
+            instrument: true,
+            display_label: String::new(),
+            midi_source: false,
+            order: 0,
+            scan_ready: true,
+            scan_succeeded: true,
+            scan_error: None,
+        };
+
+        shared.request_vst_bundle_rescan(&plugin);
+
+        assert!(shared.scan_vst_plugins.load(Ordering::Acquire));
+        assert!(!shared.repair_vst_plugins.load(Ordering::Acquire));
+        assert_eq!(
+            *shared.vst_bundle_rescan_request.lock(),
+            Some(plugin.bundle)
+        );
+        assert!(shared.vst_plugins_message.lock().contains("only"));
     }
 }
 
@@ -2168,7 +2213,13 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
     while !shared.shutdown.load(Ordering::Acquire) {
         while shared.retired.pop().is_some() {}
         if shared.scan_vst_plugins.swap(false, Ordering::AcqRel) {
-            let repair = shared.repair_vst_plugins.swap(false, Ordering::AcqRel);
+            let rescan_bundle = shared.vst_bundle_rescan_request.lock().take();
+            let repair = if rescan_bundle.is_some() {
+                shared.repair_vst_plugins.store(false, Ordering::Release);
+                false
+            } else {
+                shared.repair_vst_plugins.swap(false, Ordering::AcqRel)
+            };
             let missing_before = if repair {
                 shared
                     .vst_plugins
@@ -2181,11 +2232,18 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
             };
             *shared.status.lock() = if repair {
                 "Refreshing plugin folders and retrying only new or failed bundles…".into()
+            } else if let Some(bundle) = &rescan_bundle {
+                format!(
+                    "Rescanning {} only…",
+                    bundle.file_stem().unwrap_or_default().to_string_lossy()
+                )
             } else {
                 "Scanning standard VST3 folders and any added folders…".into()
             };
             let folders = params.vst3_folders.lock().clone();
-            let scan = if repair {
+            let scan = if let Some(bundle) = &rescan_bundle {
+                crate::portable_vst::rescan_bundle(&folders, bundle, &shared.shutdown)
+            } else if repair {
                 crate::portable_vst::repair_scan(&folders, &shared.shutdown)
             } else {
                 crate::portable_vst::configure(&folders, &shared.shutdown)
@@ -2196,6 +2254,7 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                         Ok(catalog) => (catalog, None),
                         Err(error) => (VstCatalog::default(), Some(error)),
                     };
+                    *shared.vst_blacklisted_bundles.lock() = catalog.blacklisted_bundles();
                     let entries = rustel_runtime::vst::host()
                         .plugins()
                         .into_iter()
@@ -2240,7 +2299,12 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                     let (plugins, repair_stats) = reconcile_vst_entries(entries);
                     *shared.vst_sort.lock() = catalog.sort;
                     let mut messages = Vec::new();
-                    if repair {
+                    if let Some(bundle) = &rescan_bundle {
+                        messages.push(format!(
+                            "Fresh scan complete for {}. Other plugin scan results were reused.",
+                            bundle.file_stem().unwrap_or_default().to_string_lossy()
+                        ));
+                    } else if repair {
                         let hidden_missing = missing_before + repair_stats.missing;
                         messages.push(if repair_stats.duplicates == 0 && hidden_missing == 0 {
                             "Repair complete: refreshed plugin folders and retried only new or failed bundles. Successful scan results and MIDI tags were preserved.".into()
@@ -2268,6 +2332,8 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                     *shared.vst_plugins.lock() = plugins;
                     *shared.status.lock() = if repair {
                         "VST3 plugin index repair finished.".into()
+                    } else if rescan_bundle.is_some() {
+                        "VST3 plugin rescan finished.".into()
                     } else {
                         "VST3 plugin scan finished.".into()
                     };
