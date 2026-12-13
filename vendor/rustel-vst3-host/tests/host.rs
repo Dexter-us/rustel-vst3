@@ -2585,6 +2585,111 @@ fn the_scan_names_the_plugins_and_keeps_a_fault_out_of_the_host() {
     assert!(matches!(rig.host.resolve(NAME, true), Resolved::Ready(..)));
 }
 
+#[test]
+fn excluded_bundles_are_not_scanned_and_can_be_restored() {
+    let root = std::env::temp_dir().join(format!("rustel-vst3-excluded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_folder = root.join("plugins");
+    std::fs::create_dir_all(&plugin_folder).expect("plugin folder");
+    rustel_vst3_fixture::install(&plugin_folder);
+    let bundle = std::fs::read_dir(&plugin_folder)
+        .expect("plugin folder entries")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+        })
+        .expect("fixture bundle");
+
+    let host = Host::new();
+    host.set_preset_folder(root.join("presets"));
+    host.set_worker(Some(worker_program(None)));
+    host.set_excluded_bundles(std::slice::from_ref(&bundle));
+    let folders = [plugin_folder];
+    host.scan(&folders);
+    host.scan_plugins();
+    host.wait_idle();
+    until(|| host.scan_progress().is_none().then_some(()));
+    assert!(host.plugins().is_empty());
+
+    host.set_excluded_bundles(&[]);
+    host.scan(&folders);
+    host.scan_plugins();
+    host.wait_idle();
+    until(|| host.scan_progress().is_none().then_some(()));
+    assert_eq!(
+        host.plugins()
+            .into_iter()
+            .map(|plugin| plugin.name)
+            .collect::<Vec<_>>(),
+        [NAME, TONE_NAME]
+    );
+    host.shutdown(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_targeted_rescan_retests_only_the_selected_bundle() {
+    let root = std::env::temp_dir().join(format!("rustel-vst3-rescan-one-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let plugin_folder = root.join("plugins");
+    let first_folder = plugin_folder.join("first");
+    let second_folder = plugin_folder.join("second");
+    std::fs::create_dir_all(&first_folder).expect("first plugin folder");
+    std::fs::create_dir_all(&second_folder).expect("second plugin folder");
+    rustel_vst3_fixture::install(&first_folder);
+    rustel_vst3_fixture::install(&second_folder);
+    let bundles = [first_folder, second_folder].map(|folder| {
+        std::fs::read_dir(folder)
+            .expect("plugin folder entries")
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+            })
+            .expect("fixture bundle")
+    });
+    let mark = root.join("scan-runs.txt");
+    let host = Host::new();
+    host.set_preset_folder(root.join("presets"));
+    host.set_worker(Some(worker_program_for_bundle(None, None, Some(&mark))));
+    let folders = [plugin_folder];
+    host.scan(&folders);
+    host.scan_plugins();
+    host.wait_idle();
+    until(|| host.scan_progress().is_none().then_some(()));
+
+    assert_eq!(
+        std::fs::read_to_string(&mark)
+            .expect("initial scan log")
+            .lines()
+            .count(),
+        2
+    );
+    host.rescan_bundle(&bundles[0], &folders);
+    host.wait_idle();
+    until(|| host.scan_progress().is_none().then_some(()));
+
+    let runs = std::fs::read_to_string(&mark).expect("updated scan log");
+    assert_eq!(runs.lines().count(), 3);
+    assert_eq!(
+        runs.lines()
+            .filter(|path| *path == bundles[0].to_string_lossy().as_ref())
+            .count(),
+        2
+    );
+    assert_eq!(
+        runs.lines()
+            .filter(|path| *path == bundles[1].to_string_lossy().as_ref())
+            .count(),
+        1
+    );
+    host.shutdown(Duration::from_secs(2));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// A bundle with one plugin that does not start at its scan keeps its
 /// other plugins. The cache keeps the fault of that one plugin, so a host
 /// that starts again shows the same list with no new scan.
