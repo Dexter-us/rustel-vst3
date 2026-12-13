@@ -26,6 +26,7 @@ struct ScoreFileUi {
     pending_insert: Option<String>,
     pending_score_update: Option<(String, usize)>,
     context_vst_target: Option<VstCodeTarget>,
+    parameter_popup_open: bool,
     parameter_search: String,
     midi_sample_target: String,
     midi_wavetable_target: String,
@@ -33,6 +34,14 @@ struct ScoreFileUi {
     plugin_directory_open: bool,
     plugin_search: String,
     plugin_directory_midi_only: bool,
+    user_indexes: Vec<crate::vst_catalog::UserPluginIndex>,
+    user_indexes_loaded: bool,
+    active_user_index: Option<u64>,
+    new_user_index_name: String,
+    rename_user_index_name: String,
+    new_subfolder_name: String,
+    subfolder_parent: String,
+    delete_user_index_confirm: bool,
     patch_graph: PatchGraph,
     patch_loaded: bool,
     patch_screen: bool,
@@ -321,7 +330,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                             file_ui.message = error;
                         }
                     }
-                    ui.small("Custom folders are shared by Rustel instances in this package and saved in RustelData/vst/folders.txt.");
+                    ui.small("Custom folders are shared by Rustel instances in this package and saved in RustelData/vst/folders.txt. Rustel scans nested subfolders too.");
                     if ui.button("Browse for a plugin folder…").clicked() {
                         start_folder_picker(file_ui);
                     }
@@ -342,7 +351,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         );
                     }
                     ui.small("Successful scans are reused. New, unscanned, or failed bundles are checked again; each plugin class has a 30-second limit, with a two-hour safety limit.");
-                    let plugin_count = shared.vst_plugins.lock().len();
+                    let plugin_count = available_vst_plugins(&shared).len();
                     ui.horizontal(|ui| {
                         ui.label(format!("Scanned plugins: {plugin_count}"));
                         if ui.button("Open plugin list…").clicked() {
@@ -509,7 +518,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         "Mini-notation mode accepts one pattern, such as bd [hh sd] bd. Load and Save support .strudel, .mondo, .mini, and .txt."
                     }
                 });
-                ui.small("Plugin Insert controls follow the selected language. The right-click parameter picker currently supports Strudel calls.");
+                ui.small("Click a .vsti(\"Name\") or .vst(\"Name\") call to open its parameters; choose one to insert it into the code.");
                 if !file_ui.message.is_empty() {
                     ui.colored_label(Color32::LIGHT_BLUE, &file_ui.message);
                 }
@@ -552,7 +561,47 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                     if output.response.changed() {
                         changed = true;
                     }
+                    if output.response.clicked() {
+                        let clicked_char = ui.ctx().input(|input| {
+                            input.pointer.interact_pos().map(|position| {
+                                output
+                                    .galley
+                                    .cursor_from_pos(position - output.galley_pos)
+                                    .ccursor
+                                    .index
+                            })
+                        });
+                        if let Some(clicked_char) = clicked_char {
+                            let target = find_vst_call_at_char(&draft, clicked_char);
+                            let previous_target = file_ui
+                                .context_vst_target
+                                .as_ref()
+                                .map(|target| target.name.as_str());
+                            if target
+                                .as_ref()
+                                .is_some_and(|target| Some(target.name.as_str()) != previous_target)
+                            {
+                                file_ui.parameter_search.clear();
+                            }
+                            file_ui.context_vst_target = target.clone();
+                            file_ui.parameter_popup_open = target.is_some();
+                            if let Some(target) = target {
+                                let name_range = draft[..target.name_bytes.start].chars().count()
+                                    ..draft[..target.name_bytes.end].chars().count();
+                                output.state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(name_range.start),
+                                        egui::text::CCursor::new(name_range.end),
+                                    ),
+                                ));
+                                output.state.clone().store(ui.ctx(), output.response.id);
+                                file_ui.editor_selection = Some(name_range);
+                                shared.request_vst_parameters(&target.name);
+                            }
+                        }
+                    }
                     if output.response.secondary_clicked() {
+                        file_ui.parameter_popup_open = false;
                         let previous_target = file_ui
                             .context_vst_target
                             .as_ref()
@@ -590,7 +639,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                                         egui::text::CCursor::new(name_range.end),
                                     ),
                                 ));
-                                output.state.store(ui.ctx(), output.response.id);
+                                output.state.clone().store(ui.ctx(), output.response.id);
                                 file_ui.editor_selection = Some(name_range);
                                 shared.request_vst_parameters(&target.name);
                             }
@@ -713,7 +762,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                                 &params.score_language.lock(),
                             ) {
                                 crate::score_files::ScoreLanguage::Strudel => {
-                                    menu.small("Right-click a plugin name inside .vsti(\"Name\") or .vst(\"Name\") to browse its parameters.");
+                                    menu.small("Click a plugin name inside .vsti(\"Name\") or .vst(\"Name\") to open its parameters.");
                                 }
                                 crate::score_files::ScoreLanguage::Mondo => {
                                     menu.small("Mondo parameter syntax follows the plugin name, for example: # vst ott depth 0.5.");
@@ -738,10 +787,108 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                 crate::score_files::ScoreLanguage::from_id(&params.score_language.lock()),
             );
             draw_score_dialog(ctx, file_ui, &params, setter);
+            draw_vst_parameter_popup(ctx, file_ui, &shared, &params);
             draw_folder_picker(ctx, file_ui, &params, setter);
             draw_csound_editor(ctx, file_ui, &params, setter);
         },
     )
+}
+
+fn draw_vst_parameter_popup(
+    ctx: &egui::Context,
+    file_ui: &mut ScoreFileUi,
+    shared: &Shared,
+    params: &RustelParams,
+) {
+    if !file_ui.parameter_popup_open {
+        return;
+    }
+    let Some(target) = file_ui.context_vst_target.clone() else {
+        file_ui.parameter_popup_open = false;
+        return;
+    };
+    let kind = match target.kind {
+        VstCallKind::Effect => "Effect",
+        VstCallKind::Instrument => "Instrument",
+    };
+    let state = shared.vst_parameter_state.lock().clone();
+    let mut open = file_ui.parameter_popup_open;
+    let mut selected_parameter = None;
+    egui::Window::new(format!("{kind} parameters · {}", target.name))
+        .id(egui::Id::new("rustel-vst-parameter-popup"))
+        .open(&mut open)
+        .default_size(egui::vec2(480.0, 360.0))
+        .resizable(true)
+        .show(ctx, |ui| {
+            if state.plugin != target.name || state.loading {
+                shared.request_vst_parameters(&target.name);
+                ui.colored_label(Color32::LIGHT_BLUE, "Loading plugin parameters…");
+            } else if let Some(error) = &state.error {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            } else if state.parameters.is_empty() {
+                ui.label("This plugin exposes no parameters.");
+            } else {
+                if target.has_second_argument && target.parameter_object_bytes.is_none() {
+                    ui.colored_label(
+                        Color32::YELLOW,
+                        "The call already has a non-object parameter argument. Replace it with a literal { key: value } object before adding controls.",
+                    );
+                }
+                ui.add(
+                    TextEdit::singleline(&mut file_ui.parameter_search)
+                        .hint_text("Filter parameters"),
+                );
+                let query = file_ui.parameter_search.trim().to_ascii_lowercase();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for parameter in &state.parameters {
+                            if !query.is_empty()
+                                && !parameter.name.to_ascii_lowercase().contains(&query)
+                                && !parameter.key.to_ascii_lowercase().contains(&query)
+                                && !parameter.group.to_ascii_lowercase().contains(&query)
+                            {
+                                continue;
+                            }
+                            let group = if parameter.group.is_empty() {
+                                String::new()
+                            } else {
+                                format!("{} · ", parameter.group)
+                            };
+                            let label = format!(
+                                "{group}{} ({}) · default {}",
+                                parameter.name, parameter.key, parameter.default_shown
+                            );
+                            if ui
+                                .add_enabled(
+                                    !target.has_second_argument
+                                        || target.parameter_object_bytes.is_some(),
+                                    egui::Button::new(label),
+                                )
+                                .clicked()
+                            {
+                                selected_parameter = Some(parameter.clone());
+                            }
+                        }
+                    });
+            }
+        });
+    file_ui.parameter_popup_open = open;
+
+    if let Some(parameter) = selected_parameter {
+        let draft = params.draft.lock().clone();
+        if let Some((updated, cursor)) = insert_vst_parameter(&draft, &target, &parameter) {
+            file_ui.pending_score_update = Some((updated, cursor));
+            file_ui.message = format!(
+                "Added {} to {} in the editor. Press Evaluate to apply it.",
+                parameter.name, target.name
+            );
+            file_ui.parameter_popup_open = false;
+        } else {
+            file_ui.message =
+                "The selected parameter could not be added to this plugin call.".into();
+        }
+    }
 }
 
 fn insert_code_at_char_range(
@@ -827,6 +974,31 @@ fn is_active_midi_source(plugin: &crate::engine::VstPluginEntry) -> bool {
     plugin.midi_source && plugin.scan_succeeded && plugin.scan_error.is_none()
 }
 
+fn available_vst_plugins(shared: &Shared) -> Vec<VstPluginEntry> {
+    let blacklisted = shared.vst_blacklisted_bundles.lock().clone();
+    shared
+        .vst_plugins
+        .lock()
+        .iter()
+        .filter(|plugin| {
+            !blacklisted
+                .iter()
+                .any(|bundle| same_bundle_path(bundle, &plugin.bundle))
+        })
+        .cloned()
+        .collect()
+}
+
+fn same_bundle_path(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let identity = |path: &std::path::Path| {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    identity(left).eq_ignore_ascii_case(&identity(right))
+}
+
 fn next_open_patch_position(graph: &PatchGraph) -> [f32; 2] {
     for slot in 0..=MAX_PATCH_NODES {
         let column = slot % 3;
@@ -872,7 +1044,7 @@ fn draw_patch_editor(
     let mut changed = false;
     let mut new_node = None;
     let mut new_node_position = None;
-    let plugins = shared.vst_plugins.lock().clone();
+    let plugins = available_vst_plugins(shared);
     let instrument_count = plugins.iter().filter(|plugin| plugin.instrument).count();
     let effect_count = plugins.iter().filter(|plugin| !plugin.instrument).count();
     let midi_source_count = plugins
@@ -1171,29 +1343,31 @@ fn draw_patch_editor(
         .any(|node| matches!(node.kind, PatchNodeKind::Output));
     canvas_response.context_menu(|ui| {
         ui.label("Add a block at this position");
-        if ui.button("MIDI pattern").clicked() {
-            new_node = Some(PatchNodeKind::NotePattern {
-                expression: "note(\"c3 e3 g3\")".into(),
-            });
-            new_node_position = file_ui.patch_add_position.take();
-            ui.close_menu();
-        }
-        if ui.button("DAW MIDI input").clicked() {
-            new_node = Some(PatchNodeKind::HostMidiInput);
-            new_node_position = file_ui.patch_add_position.take();
-            ui.close_menu();
-        }
-        if ui
-            .add_enabled(midi_source_count > 0, egui::Button::new("MIDI VST3 source"))
-            .clicked()
-        {
-            new_node = Some(PatchNodeKind::MidiVst {
-                plugin: first_plugin_name(shared, is_active_midi_source).unwrap_or_default(),
-                is_effect: true,
-            });
-            new_node_position = file_ui.patch_add_position.take();
-            ui.close_menu();
-        }
+        ui.menu_button("MIDI", |ui| {
+            if ui.button("MIDI pattern").clicked() {
+                new_node = Some(PatchNodeKind::NotePattern {
+                    expression: "note(\"c3 e3 g3\")".into(),
+                });
+                new_node_position = file_ui.patch_add_position.take();
+                ui.close_menu();
+            }
+            if ui.button("DAW MIDI input").clicked() {
+                new_node = Some(PatchNodeKind::HostMidiInput);
+                new_node_position = file_ui.patch_add_position.take();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(midi_source_count > 0, egui::Button::new("MIDI VST3 source"))
+                .clicked()
+            {
+                new_node = Some(PatchNodeKind::MidiVst {
+                    plugin: first_plugin_name(shared, is_active_midi_source).unwrap_or_default(),
+                    is_effect: true,
+                });
+                new_node_position = file_ui.patch_add_position.take();
+                ui.close_menu();
+            }
+        });
         ui.menu_button("Instrument", |ui| {
             for kind in [
                 InstrumentKind::RustelSynth,
@@ -1820,12 +1994,10 @@ fn draw_vst_editor_buttons(ui: &mut egui::Ui, plugin: &str, shared: &Shared, mes
                 editor.close();
             }
         }
-        let preview_entry = shared
-            .vst_plugins
-            .lock()
-            .iter()
+        let preview_entry = available_vst_plugins(shared)
+            .into_iter()
             .find(|entry| entry.name.eq_ignore_ascii_case(plugin.trim()))
-            .cloned();
+            ;
         if let Some(entry) = preview_entry {
             if ui
                 .button("Preview copy")
@@ -1862,12 +2034,9 @@ fn open_patch_vst_editor(plugin: &str, shared: &Shared, message: &mut String) {
             *message = "Opening this VST3's editor…".into();
         }
         [] => {
-            let entry = shared
-                .vst_plugins
-                .lock()
-                .iter()
-                .find(|entry| entry.name.eq_ignore_ascii_case(plugin.trim()))
-                .cloned();
+            let entry = available_vst_plugins(shared)
+                .into_iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(plugin.trim()));
             if let Some(entry) = entry {
                 shared.request_vst_preview(&entry);
                 *message =
@@ -1885,14 +2054,9 @@ fn open_patch_vst_editor(plugin: &str, shared: &Shared, message: &mut String) {
 }
 
 fn open_patch_midi_editor(plugin: &str, shared: &Shared, message: &mut String) {
-    let entry = shared
-        .vst_plugins
-        .lock()
-        .iter()
-        .find(|entry| {
-            entry.name.eq_ignore_ascii_case(plugin.trim()) && is_active_midi_source(entry)
-        })
-        .cloned();
+    let entry = available_vst_plugins(shared).into_iter().find(|entry| {
+        entry.name.eq_ignore_ascii_case(plugin.trim()) && is_active_midi_source(entry)
+    });
     match entry {
         Some(entry) => match shared.open_live_midi_editor(&entry) {
             Ok(()) => {
@@ -1915,7 +2079,7 @@ fn draw_plugin_picker(
     shared: &Shared,
     filter: PluginPickerFilter,
 ) -> bool {
-    let plugins = shared.vst_plugins.lock().clone();
+    let plugins = available_vst_plugins(shared);
     let available_count = plugins
         .iter()
         .filter(|plugin| plugin_picker_matches(plugin, filter))
@@ -1979,9 +2143,7 @@ fn first_plugin_name(
     shared: &Shared,
     predicate: impl Fn(&VstPluginEntry) -> bool,
 ) -> Option<String> {
-    shared
-        .vst_plugins
-        .lock()
+    available_vst_plugins(shared)
         .iter()
         .find(|plugin| predicate(plugin))
         .map(|plugin| plugin.name.clone())
@@ -2359,6 +2521,13 @@ fn draw_plugin_directory(
     if !file_ui.plugin_directory_open {
         return;
     }
+    if !file_ui.user_indexes_loaded {
+        match crate::vst_catalog::VstCatalog::load() {
+            Ok(catalog) => file_ui.user_indexes = catalog.user_indexes().to_vec(),
+            Err(error) => file_ui.message = error,
+        }
+        file_ui.user_indexes_loaded = true;
+    }
 
     let mut open = file_ui.plugin_directory_open;
     let mut close_after_insert = false;
@@ -2377,6 +2546,12 @@ fn draw_plugin_directory(
                 file_ui.midi_graph_target = "sine(sFreq).mul(0.2).out()".into();
             }
             let mut plugins = shared.vst_plugins.lock().clone();
+            let blacklisted_bundles = shared.vst_blacklisted_bundles.lock().clone();
+            plugins.retain(|plugin| {
+                !blacklisted_bundles
+                    .iter()
+                    .any(|bundle| same_bundle_path(bundle, &plugin.bundle))
+            });
             let plugin_message = shared.vst_plugins_message.lock().clone();
             let saved_sort = *shared.vst_sort.lock();
             let mut sort = saved_sort;
@@ -2385,19 +2560,199 @@ fn draw_plugin_directory(
                 .filter(|plugin| is_active_midi_source(plugin))
                 .count();
 
-            ui.horizontal(|ui| {
+            let active_index_name = file_ui
+                .active_user_index
+                .and_then(|id| file_ui.user_indexes.iter().find(|index| index.id == id))
+                .map(|index| index.name.clone())
+                .unwrap_or_else(|| "User indexes".into());
+            ui.horizontal_wrapped(|ui| {
                 ui.strong(format!("{} scanned", plugins.len()));
-                ui.selectable_value(
-                    &mut file_ui.plugin_directory_midi_only,
-                    false,
-                    format!("All plugins ({})", plugins.len()),
-                );
-                ui.selectable_value(
-                    &mut file_ui.plugin_directory_midi_only,
-                    true,
-                    format!("MIDI index ({midi_source_count} active)"),
-                );
+                if ui
+                    .selectable_label(
+                        !file_ui.plugin_directory_midi_only
+                            && file_ui.active_user_index.is_none(),
+                        format!("All plugins ({})", plugins.len()),
+                    )
+                    .clicked()
+                {
+                    file_ui.plugin_directory_midi_only = false;
+                    file_ui.active_user_index = None;
+                }
+                if ui
+                    .selectable_label(
+                        file_ui.plugin_directory_midi_only,
+                        format!("MIDI index ({midi_source_count} active)"),
+                    )
+                    .clicked()
+                {
+                    file_ui.plugin_directory_midi_only = true;
+                    file_ui.active_user_index = None;
+                }
+                egui::ComboBox::from_id_salt("rustel-user-plugin-index")
+                    .selected_text(active_index_name)
+                    .show_ui(ui, |ui| {
+                        for index in &file_ui.user_indexes {
+                            if ui
+                                .selectable_value(
+                                    &mut file_ui.active_user_index,
+                                    Some(index.id),
+                                    &index.name,
+                                )
+                                .clicked()
+                            {
+                                file_ui.plugin_directory_midi_only = false;
+                                file_ui.rename_user_index_name = index.name.clone();
+                                file_ui.subfolder_parent.clear();
+                            }
+                        }
+                    });
             });
+            let mut create_index = false;
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut file_ui.new_user_index_name)
+                        .desired_width(220.0)
+                        .hint_text("New user index name"),
+                );
+                create_index = ui.button("Create index").clicked();
+            });
+            if create_index {
+                match crate::vst_catalog::VstCatalog::create_user_index(
+                    &file_ui.new_user_index_name,
+                ) {
+                    Ok(index) => {
+                        file_ui.new_user_index_name.clear();
+                        file_ui.rename_user_index_name = index.name.clone();
+                        file_ui.active_user_index = Some(index.id);
+                        file_ui.user_indexes.push(index);
+                    }
+                    Err(error) => file_ui.message = error,
+                }
+            }
+            let active_index = file_ui
+                .active_user_index
+                .and_then(|id| file_ui.user_indexes.iter().find(|index| index.id == id).cloned());
+            let mut rename_index = false;
+            let mut open_delete_confirmation = false;
+            let mut create_subfolder = false;
+            if let Some(index) = &active_index {
+                if file_ui.rename_user_index_name.is_empty() {
+                    file_ui.rename_user_index_name = index.name.clone();
+                }
+                if !index.folders.contains(&file_ui.subfolder_parent) {
+                    file_ui.subfolder_parent.clear();
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Index:");
+                    ui.add(
+                        TextEdit::singleline(&mut file_ui.rename_user_index_name)
+                            .desired_width(180.0),
+                    );
+                    rename_index = ui.button("Rename").clicked();
+                    if ui.button("Delete index…").clicked() {
+                        open_delete_confirmation = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Create subfolder under");
+                    egui::ComboBox::from_id_salt("rustel-user-index-folder-parent")
+                        .selected_text(if file_ui.subfolder_parent.is_empty() {
+                            "Root"
+                        } else {
+                            file_ui.subfolder_parent.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut file_ui.subfolder_parent,
+                                String::new(),
+                                "Root",
+                            );
+                            for folder in &index.folders {
+                                ui.selectable_value(
+                                    &mut file_ui.subfolder_parent,
+                                    folder.clone(),
+                                    folder,
+                                );
+                            }
+                        });
+                    ui.add(
+                        TextEdit::singleline(&mut file_ui.new_subfolder_name)
+                            .desired_width(180.0)
+                            .hint_text("Subfolder name"),
+                    );
+                    create_subfolder = ui.button("Create subfolder").clicked();
+                });
+            }
+            if rename_index {
+                if let Some(id) = file_ui.active_user_index {
+                    match crate::vst_catalog::VstCatalog::rename_user_index(
+                        id,
+                        &file_ui.rename_user_index_name,
+                    ) {
+                        Ok(()) => {
+                            if let Some(index) =
+                                file_ui.user_indexes.iter_mut().find(|index| index.id == id)
+                            {
+                                index.name = file_ui.rename_user_index_name.trim().to_owned();
+                            }
+                        }
+                        Err(error) => file_ui.message = error,
+                    }
+                }
+            }
+            if create_subfolder {
+                if let Some(id) = file_ui.active_user_index {
+                    match crate::vst_catalog::VstCatalog::create_user_subfolder(
+                        id,
+                        &file_ui.subfolder_parent,
+                        &file_ui.new_subfolder_name,
+                    ) {
+                        Ok(folder) => {
+                            if let Some(index) =
+                                file_ui.user_indexes.iter_mut().find(|index| index.id == id)
+                            {
+                                index.folders.push(folder);
+                                index.folders.sort_by_key(|path| path.to_ascii_lowercase());
+                            }
+                            file_ui.new_subfolder_name.clear();
+                        }
+                        Err(error) => file_ui.message = error,
+                    }
+                }
+            }
+            if open_delete_confirmation {
+                file_ui.delete_user_index_confirm = true;
+            }
+            let mut delete_index = false;
+            let mut cancel_delete_index = false;
+            if file_ui.delete_user_index_confirm {
+                egui::Window::new("Delete user index?")
+                    .id(egui::Id::new("rustel-delete-user-vst-index"))
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label("This removes the index and its organization only. Plugin files are not deleted.");
+                        ui.horizontal(|ui| {
+                            delete_index = ui.button("Delete index").clicked();
+                            cancel_delete_index = ui.button("Cancel").clicked();
+                        });
+                    });
+            }
+            if delete_index || cancel_delete_index {
+                file_ui.delete_user_index_confirm = false;
+            }
+            if delete_index
+                && let Some(id) = file_ui.active_user_index
+            {
+                match crate::vst_catalog::VstCatalog::delete_user_index(id) {
+                    Ok(()) => {
+                        file_ui.user_indexes.retain(|index| index.id != id);
+                        file_ui.active_user_index = None;
+                        file_ui.rename_user_index_name.clear();
+                    }
+                    Err(error) => file_ui.message = error,
+                }
+            }
             if ui
                 .button("Repair plugin index")
                 .on_hover_text(
@@ -2421,6 +2776,50 @@ fn draw_plugin_directory(
             if !plugin_message.is_empty() {
                 ui.colored_label(Color32::LIGHT_BLUE, &plugin_message);
             }
+            let mut restore_bundle = None;
+            if !blacklisted_bundles.is_empty() {
+                ui.collapsing(
+                    format!("Blacklisted bundles ({})", blacklisted_bundles.len()),
+                    |ui| {
+                        ui.small(
+                            "These bundles are skipped during scans. Unblacklist one to scan it again.",
+                        );
+                        for bundle in &blacklisted_bundles {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    bundle
+                                        .file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy(),
+                                )
+                                .on_hover_text(bundle.display().to_string());
+                                if ui.small_button("Unblacklist").clicked() {
+                                    restore_bundle = Some(bundle.clone());
+                                }
+                            });
+                        }
+                    },
+                );
+            }
+            if let Some(bundle) = restore_bundle {
+                match crate::vst_catalog::VstCatalog::set_bundle_blacklisted(&bundle, false) {
+                    Ok(()) => {
+                        shared
+                            .vst_blacklisted_bundles
+                            .lock()
+                            .retain(|saved| !same_bundle_path(saved, &bundle));
+                        shared.request_vst_repair();
+                        file_ui.message = format!(
+                            "Removed {} from the blacklist. Rustel will scan it again.",
+                            bundle
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                        );
+                    }
+                    Err(error) => file_ui.message = error,
+                }
+            }
             let preview_message = shared.vst_preview_message.lock().clone();
             if !preview_message.is_empty() {
                 ui.colored_label(Color32::LIGHT_BLUE, preview_message);
@@ -2436,6 +2835,7 @@ fn draw_plugin_directory(
                     .show_ui(ui, |ui| {
                         for option in [
                             crate::vst_catalog::VstSort::Name,
+                            crate::vst_catalog::VstSort::Manufacturer,
                             crate::vst_catalog::VstSort::Type,
                             crate::vst_catalog::VstSort::Category,
                             crate::vst_catalog::VstSort::MidiFirst,
@@ -2478,13 +2878,27 @@ fn draw_plugin_directory(
                 .filter(|plugin| plugin.instrument)
                 .cloned()
                 .collect::<Vec<_>>();
+            let mut user_indexes = file_ui.user_indexes.clone();
             let mut directory_changed = sort != saved_sort;
             let mut reorder = None;
+            let selected_collection = file_ui
+                .active_user_index
+                .and_then(|id| user_indexes.iter().find(|index| index.id == id).cloned());
+            let mut collection_actions = Vec::new();
 
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    if plugins.is_empty() {
+                    if let Some(index) = &selected_collection {
+                        draw_user_index_view(
+                            ui,
+                            index,
+                            &plugins,
+                            &query,
+                            sort,
+                            &mut collection_actions,
+                        );
+                    } else if plugins.is_empty() {
                         ui.small("After scanning, open this list to browse all found instruments and effects.");
                     } else if visible_indices.is_empty()
                         && file_ui.plugin_directory_midi_only
@@ -2509,6 +2923,7 @@ fn draw_plugin_directory(
                                 shared,
                                 &mut plugins[index],
                                 &targets,
+                                &mut user_indexes,
                                 index,
                                 total_plugins,
                                 sort,
@@ -2526,6 +2941,39 @@ fn draw_plugin_directory(
                             && file_ui.plugin_directory_midi_only
                         {
                             ui.small("Choose All plugins to change the full manual order.");
+                        }
+                    } else if sort == crate::vst_catalog::VstSort::Manufacturer {
+                        let mut groups = std::collections::BTreeMap::<String, Vec<usize>>::new();
+                        for &index in &visible_indices {
+                            let manufacturer = manufacturer_group(&plugins[index]);
+                            groups.entry(manufacturer).or_default().push(index);
+                        }
+                        for (manufacturer, indices) in groups {
+                            egui::CollapsingHeader::new(format!(
+                                "{manufacturer} ({})",
+                                indices.len()
+                            ))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for index in indices {
+                                    draw_plugin_row(
+                                        ui,
+                                        shared,
+                                        &mut plugins[index],
+                                        &targets,
+                                        &mut user_indexes,
+                                        index,
+                                        total_plugins,
+                                        sort,
+                                        false,
+                                        &mut directory_changed,
+                                        &mut reorder,
+                                        &mut close_after_insert,
+                                        file_ui,
+                                        language,
+                                    );
+                                }
+                            });
                         }
                     } else {
                         let mut groups =
@@ -2563,6 +3011,7 @@ fn draw_plugin_directory(
                                                 shared,
                                                 &mut plugins[index],
                                                 &targets,
+                                                &mut user_indexes,
                                                 index,
                                                 total_plugins,
                                                 sort,
@@ -2596,6 +3045,42 @@ fn draw_plugin_directory(
                     }
                 });
 
+            if file_ui.active_user_index.is_none() {
+                file_ui.user_indexes = user_indexes;
+            }
+            for action in collection_actions {
+                let result = match action {
+                    UserIndexAction::SetFolder {
+                        index_id,
+                        plugin_key,
+                        folder,
+                    } => crate::vst_catalog::VstCatalog::set_user_index_member(
+                        index_id,
+                        &plugin_key,
+                        &folder,
+                    ),
+                    UserIndexAction::Remove {
+                        index_id,
+                        plugin_key,
+                    } => crate::vst_catalog::VstCatalog::remove_user_index_member(
+                        index_id,
+                        &plugin_key,
+                    ),
+                    UserIndexAction::DeleteEmptyFolder { index_id, folder } => {
+                        crate::vst_catalog::VstCatalog::delete_empty_user_subfolder(
+                            index_id, &folder,
+                        )
+                    }
+                };
+                match result {
+                    Ok(()) => match crate::vst_catalog::VstCatalog::load() {
+                        Ok(catalog) => file_ui.user_indexes = catalog.user_indexes().to_vec(),
+                        Err(error) => file_ui.message = error,
+                    },
+                    Err(error) => file_ui.message = error,
+                }
+            }
+
             if directory_changed {
                 *shared.vst_plugins.lock() = plugins.clone();
                 if let Err(error) = save_plugin_directory(sort, &plugins) {
@@ -2611,6 +3096,7 @@ fn draw_plugin_row(
     shared: &Shared,
     plugin: &mut crate::engine::VstPluginEntry,
     targets: &[crate::engine::VstPluginEntry],
+    user_indexes: &mut Vec<crate::vst_catalog::UserPluginIndex>,
     index: usize,
     total: usize,
     sort: crate::vst_catalog::VstSort,
@@ -2621,6 +3107,7 @@ fn draw_plugin_row(
     file_ui: &mut ScoreFileUi,
     language: crate::score_files::ScoreLanguage,
 ) {
+    let mut add_to_index = None;
     ui.group(|ui| {
         ui.horizontal_wrapped(|ui| {
             ui.strong(plugin_display_label(plugin))
@@ -2639,6 +3126,34 @@ fn draw_plugin_row(
                 Color32::YELLOW,
                 format!("Rustel scan could not load this copy: {error}"),
             );
+            if ui
+                .small_button("Blacklist bundle")
+                .on_hover_text("Skip this entire .vst3 bundle during future scans.")
+                .clicked()
+            {
+                match crate::vst_catalog::VstCatalog::set_bundle_blacklisted(&plugin.bundle, true) {
+                    Ok(()) => {
+                        let mut blacklisted = shared.vst_blacklisted_bundles.lock();
+                        if !blacklisted
+                            .iter()
+                            .any(|saved| same_bundle_path(saved, &plugin.bundle))
+                        {
+                            blacklisted.push(plugin.bundle.clone());
+                        }
+                        drop(blacklisted);
+                        shared.request_vst_repair();
+                        file_ui.message = format!(
+                            "Blacklisted {}. Rustel will skip this bundle on future scans.",
+                            plugin
+                                .bundle
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                        );
+                    }
+                    Err(error) => file_ui.message = error,
+                }
+            }
         }
         let vendor = if plugin.vendor.is_empty() {
             "Vendor unavailable"
@@ -2653,6 +3168,16 @@ fn draw_plugin_row(
         ui.small(format!("{vendor} · {category}"));
         ui.horizontal_wrapped(|ui| {
             let preview_open = shared.has_vst_preview(&plugin.key);
+            if plugin.scan_succeeded
+                && ui
+                    .small_button("Rescan this VST")
+                    .on_hover_text(
+                        "Force a fresh scan of this .vst3 bundle only, updating its plugin names without rescanning other bundles.",
+                    )
+                    .clicked()
+            {
+                shared.request_vst_bundle_rescan(plugin);
+            }
             if ui
                 .small_button(if preview_open {
                     "Close preview"
@@ -2714,6 +3239,24 @@ fn draw_plugin_row(
             }
             if !can_add_to_midi_index {
                 ui.small("Scan this plugin successfully before adding it to the MIDI index.");
+            }
+            if !user_indexes.is_empty() {
+                ui.menu_button("Add to index", |ui| {
+                    for collection in user_indexes.iter() {
+                        ui.menu_button(&collection.name, |ui| {
+                            if ui.button("Root").clicked() {
+                                add_to_index = Some((collection.id, String::new()));
+                                ui.close_menu();
+                            }
+                            for folder in &collection.folders {
+                                if ui.button(folder).clicked() {
+                                    add_to_index = Some((collection.id, folder.clone()));
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                });
             }
             if language == crate::score_files::ScoreLanguage::Mini {
                 ui.small(
@@ -2825,6 +3368,32 @@ fn draw_plugin_row(
             }
         });
     });
+    if let Some((index_id, folder)) = add_to_index {
+        match crate::vst_catalog::VstCatalog::set_user_index_member(index_id, &plugin.key, &folder)
+        {
+            Ok(()) => {
+                if let Some(collection) = user_indexes.iter_mut().find(|index| index.id == index_id)
+                {
+                    if let Some(member) = collection
+                        .members
+                        .iter_mut()
+                        .find(|member| member.plugin_key == plugin.key)
+                    {
+                        member.folder = folder;
+                    } else {
+                        collection
+                            .members
+                            .push(crate::vst_catalog::UserPluginIndexMember {
+                                plugin_key: plugin.key.clone(),
+                                folder,
+                            });
+                    }
+                }
+                file_ui.message = "Plugin added to the user index.".into();
+            }
+            Err(error) => file_ui.message = error,
+        }
+    }
 }
 
 fn plugin_matches_search(plugin: &crate::engine::VstPluginEntry, query: &str) -> bool {
@@ -2869,38 +3438,228 @@ fn plugin_category_group(plugin: &crate::engine::VstPluginEntry) -> (String, Str
     (type_group.to_owned(), subcategory)
 }
 
+#[derive(Default)]
+struct UserIndexFolderTree {
+    members: Vec<String>,
+    folders: std::collections::BTreeMap<String, UserIndexFolderTree>,
+}
+
+enum UserIndexAction {
+    SetFolder {
+        index_id: u64,
+        plugin_key: String,
+        folder: String,
+    },
+    Remove {
+        index_id: u64,
+        plugin_key: String,
+    },
+    DeleteEmptyFolder {
+        index_id: u64,
+        folder: String,
+    },
+}
+
+fn user_index_folder_tree(index: &crate::vst_catalog::UserPluginIndex) -> UserIndexFolderTree {
+    let mut root = UserIndexFolderTree::default();
+    for folder in &index.folders {
+        let mut current = &mut root;
+        for part in folder.split('/') {
+            current = current.folders.entry(part.to_owned()).or_default();
+        }
+    }
+    for member in &index.members {
+        let mut current = &mut root;
+        for part in member.folder.split('/').filter(|part| !part.is_empty()) {
+            current = current.folders.entry(part.to_owned()).or_default();
+        }
+        current.members.push(member.plugin_key.clone());
+    }
+    root
+}
+
+fn draw_user_index_view(
+    ui: &mut egui::Ui,
+    index: &crate::vst_catalog::UserPluginIndex,
+    plugins: &[VstPluginEntry],
+    query: &str,
+    sort: crate::vst_catalog::VstSort,
+    actions: &mut Vec<UserIndexAction>,
+) {
+    ui.small(format!(
+        "{} plugin(s) organized in {} subfolder(s). Plugins can belong to other indexes too.",
+        index.members.len(),
+        index.folders.len()
+    ));
+    if index.members.is_empty() {
+        ui.label("This index is empty. Browse All plugins and use Add to index on a plugin.");
+    }
+    let tree = user_index_folder_tree(index);
+    draw_user_index_folder(ui, index, "", &tree, plugins, query, sort, actions);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_user_index_folder(
+    ui: &mut egui::Ui,
+    index: &crate::vst_catalog::UserPluginIndex,
+    folder_path: &str,
+    node: &UserIndexFolderTree,
+    plugins: &[VstPluginEntry],
+    query: &str,
+    sort: crate::vst_catalog::VstSort,
+    actions: &mut Vec<UserIndexAction>,
+) {
+    let mut members = node.members.clone();
+    members.sort_by(|left, right| {
+        let left_plugin = plugins.iter().find(|plugin| plugin.key == *left);
+        let right_plugin = plugins.iter().find(|plugin| plugin.key == *right);
+        match (left_plugin, right_plugin) {
+            (Some(left), Some(right)) => compare_vst_plugins(left, right, sort),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => left.cmp(right),
+        }
+    });
+    for key in members {
+        let plugin = plugins.iter().find(|plugin| plugin.key == key);
+        if let Some(plugin) = plugin
+            && !query.is_empty()
+            && !plugin_matches_search(plugin, query)
+        {
+            continue;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(plugin) = plugin {
+                ui.label(plugin_display_label(plugin))
+                    .on_hover_text(plugin.bundle.display().to_string());
+                ui.small(manufacturer_group(plugin));
+            } else {
+                ui.colored_label(Color32::YELLOW, "Unavailable plugin");
+                ui.small(key.clone()).on_hover_text(key.clone());
+            }
+            let current_folder = index
+                .members
+                .iter()
+                .find(|member| member.plugin_key == key)
+                .map(|member| member.folder.as_str())
+                .unwrap_or("");
+            egui::ComboBox::from_id_salt(("user-index-member-folder", index.id, key.as_str()))
+                .selected_text(if current_folder.is_empty() {
+                    "Root"
+                } else {
+                    current_folder
+                })
+                .show_ui(ui, |ui| {
+                    for folder in
+                        std::iter::once("").chain(index.folders.iter().map(String::as_str))
+                    {
+                        if ui
+                            .selectable_label(
+                                current_folder == folder,
+                                if folder.is_empty() { "Root" } else { folder },
+                            )
+                            .clicked()
+                        {
+                            actions.push(UserIndexAction::SetFolder {
+                                index_id: index.id,
+                                plugin_key: key.clone(),
+                                folder: folder.to_owned(),
+                            });
+                        }
+                    }
+                });
+            if ui.small_button("Remove").clicked() {
+                actions.push(UserIndexAction::Remove {
+                    index_id: index.id,
+                    plugin_key: key.clone(),
+                });
+            }
+        });
+    }
+    for (name, child) in &node.folders {
+        let path = if folder_path.is_empty() {
+            name.clone()
+        } else {
+            format!("{folder_path}/{name}")
+        };
+        let count = user_index_folder_member_count(child);
+        egui::CollapsingHeader::new(format!("{name} ({count})"))
+            .id_salt(("user-index-folder", index.id, path.as_str()))
+            .default_open(true)
+            .show(ui, |ui| {
+                draw_user_index_folder(ui, index, &path, child, plugins, query, sort, actions);
+            });
+    }
+    if !folder_path.is_empty() && node.members.is_empty() && node.folders.is_empty() {
+        if ui.small_button("Delete empty subfolder").clicked() {
+            actions.push(UserIndexAction::DeleteEmptyFolder {
+                index_id: index.id,
+                folder: folder_path.to_owned(),
+            });
+        }
+    }
+}
+
+fn user_index_folder_member_count(node: &UserIndexFolderTree) -> usize {
+    node.members.len()
+        + node
+            .folders
+            .values()
+            .map(user_index_folder_member_count)
+            .sum::<usize>()
+}
+
+fn manufacturer_group(plugin: &crate::engine::VstPluginEntry) -> String {
+    let manufacturer = plugin.vendor.trim();
+    if manufacturer.is_empty() {
+        "Unknown manufacturer".to_owned()
+    } else {
+        manufacturer.to_owned()
+    }
+}
+
 fn sort_vst_plugins(
     plugins: &mut [crate::engine::VstPluginEntry],
     sort: crate::vst_catalog::VstSort,
 ) {
-    plugins.sort_by(|left, right| {
-        let name_order = || {
-            plugin_display_label(left)
-                .to_ascii_lowercase()
-                .cmp(&plugin_display_label(right).to_ascii_lowercase())
-                .then_with(|| left.key.cmp(&right.key))
-        };
-        match sort {
-            crate::vst_catalog::VstSort::Name => name_order(),
-            crate::vst_catalog::VstSort::Type => right
-                .instrument
-                .cmp(&left.instrument)
-                .then_with(|| left.midi_source.cmp(&right.midi_source))
-                .then_with(|| name_order()),
-            crate::vst_catalog::VstSort::Category => left
-                .categories
-                .to_ascii_lowercase()
-                .cmp(&right.categories.to_ascii_lowercase())
-                .then_with(|| name_order()),
-            crate::vst_catalog::VstSort::MidiFirst => right
-                .midi_source
-                .cmp(&left.midi_source)
-                .then_with(|| name_order()),
-            crate::vst_catalog::VstSort::Manual => {
-                left.order.cmp(&right.order).then_with(|| name_order())
-            }
+    plugins.sort_by(|left, right| compare_vst_plugins(left, right, sort));
+}
+
+fn compare_vst_plugins(
+    left: &crate::engine::VstPluginEntry,
+    right: &crate::engine::VstPluginEntry,
+    sort: crate::vst_catalog::VstSort,
+) -> std::cmp::Ordering {
+    let name_order = || {
+        plugin_display_label(left)
+            .to_ascii_lowercase()
+            .cmp(&plugin_display_label(right).to_ascii_lowercase())
+            .then_with(|| left.key.cmp(&right.key))
+    };
+    match sort {
+        crate::vst_catalog::VstSort::Name => name_order(),
+        crate::vst_catalog::VstSort::Manufacturer => manufacturer_group(left)
+            .to_ascii_lowercase()
+            .cmp(&manufacturer_group(right).to_ascii_lowercase())
+            .then_with(|| name_order()),
+        crate::vst_catalog::VstSort::Type => right
+            .instrument
+            .cmp(&left.instrument)
+            .then_with(|| left.midi_source.cmp(&right.midi_source))
+            .then_with(|| name_order()),
+        crate::vst_catalog::VstSort::Category => left
+            .categories
+            .to_ascii_lowercase()
+            .cmp(&right.categories.to_ascii_lowercase())
+            .then_with(|| name_order()),
+        crate::vst_catalog::VstSort::MidiFirst => right
+            .midi_source
+            .cmp(&left.midi_source)
+            .then_with(|| name_order()),
+        crate::vst_catalog::VstSort::Manual => {
+            left.order.cmp(&right.order).then_with(|| name_order())
         }
-    });
+    }
 }
 
 fn plugin_display_label(plugin: &crate::engine::VstPluginEntry) -> &str {
@@ -3120,7 +3879,7 @@ mod vst_code_generation_tests {
     use super::{
         PATCH_NODE_COLLISION_HEIGHT, PATCH_NODE_COLUMN_STEP, PATCH_NODE_WIDTH, PluginPickerFilter,
         VstCallKind, find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter,
-        list_orc_files, next_open_patch_position, orc_picker_start_directory,
+        list_orc_files, manufacturer_group, next_open_patch_position, orc_picker_start_directory,
         plugin_category_group, plugin_example, plugin_example_for_language, plugin_matches_search,
         plugin_midi_example, plugin_midi_example_for_language, plugin_midi_target_example,
         plugin_midi_target_example_for_language, plugin_picker_label, plugin_picker_matches,
@@ -3364,6 +4123,39 @@ mod vst_code_generation_tests {
 
         sort_vst_plugins(&mut plugins, VstSort::Manual);
         assert_eq!(plugins[0].key, "a");
+    }
+
+    #[test]
+    fn manufacturer_sort_groups_and_orders_plugins_by_vendor() {
+        let plugin = |key: &str, name: &str, vendor: &str| VstPluginEntry {
+            key: key.into(),
+            name: name.into(),
+            bundle: std::path::PathBuf::new(),
+            vendor: vendor.into(),
+            categories: "Instrument|Synth".into(),
+            instrument: true,
+            display_label: String::new(),
+            midi_source: false,
+            order: 0,
+            scan_ready: true,
+            scan_succeeded: true,
+            scan_error: None,
+        };
+        let mut plugins = vec![
+            plugin("z", "Alpha", "Zeta Audio"),
+            plugin("b", "Beta", "Acme"),
+            plugin("a", "Alpha", "Acme"),
+            plugin("x", "No Vendor", ""),
+        ];
+        sort_vst_plugins(&mut plugins, VstSort::Manufacturer);
+        assert_eq!(
+            plugins
+                .iter()
+                .map(|plugin| plugin.key.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "x", "z"]
+        );
+        assert_eq!(manufacturer_group(&plugins[2]), "Unknown manufacturer");
     }
 
     #[test]
