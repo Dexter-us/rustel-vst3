@@ -1,7 +1,7 @@
 use std::{
     ffi::OsStr,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Mutex,
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
@@ -89,15 +89,28 @@ fn user_folders_file() -> Option<PathBuf> {
 }
 
 pub fn configure(extra_folders: &str, cancelled: &AtomicBool) -> Result<(), String> {
-    configure_scan(extra_folders, cancelled, false)
+    let blacklisted = crate::vst_catalog::VstCatalog::load()?.blacklisted_bundles();
+    configure_scan(extra_folders, &blacklisted, None, cancelled, false)
 }
 
 pub fn repair_scan(extra_folders: &str, cancelled: &AtomicBool) -> Result<(), String> {
-    configure_scan(extra_folders, cancelled, true)
+    let blacklisted = crate::vst_catalog::VstCatalog::load()?.blacklisted_bundles();
+    configure_scan(extra_folders, &blacklisted, None, cancelled, true)
+}
+
+pub fn rescan_bundle(
+    extra_folders: &str,
+    bundle: &Path,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
+    let blacklisted = crate::vst_catalog::VstCatalog::load()?.blacklisted_bundles();
+    configure_scan(extra_folders, &blacklisted, Some(bundle), cancelled, false)
 }
 
 fn configure_scan(
     extra_folders: &str,
+    blacklisted_bundles: &[PathBuf],
+    rescan_bundle: Option<&Path>,
     cancelled: &AtomicBool,
     retry_unscanned: bool,
 ) -> Result<(), String> {
@@ -116,7 +129,10 @@ fn configure_scan(
     let folders = read_user_folders()?.unwrap_or_else(|| split_folders(extra_folders));
     rustel_runtime::vst::set_user_folders(folders);
     let host = rustel_runtime::vst::host();
-    if retry_unscanned {
+    host.set_excluded_bundles(blacklisted_bundles);
+    if let Some(bundle) = rescan_bundle {
+        host.rescan_bundle(bundle, &rustel_runtime::vst::folders());
+    } else if retry_unscanned {
         host.retry_unscanned(&rustel_runtime::vst::folders());
     } else {
         rustel_runtime::vst::scan_in_background();
