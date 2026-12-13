@@ -2,9 +2,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// A vendor folder in a VST3 folder is one or two levels deep.
-const MAX_DEPTH: usize = 4;
-
 /// The folders the VST3 standard names for this system.
 pub fn default_folders() -> Vec<PathBuf> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
@@ -26,29 +23,35 @@ pub fn default_folders() -> Vec<PathBuf> {
 /// Every `.vst3` bundle under the folders, sorted, each one time.
 pub fn find_bundles(folders: &[PathBuf]) -> Vec<PathBuf> {
     let mut bundles = Vec::new();
-    for folder in folders {
-        walk(folder, MAX_DEPTH, &mut bundles);
+    let mut visited = std::collections::HashSet::new();
+    let mut pending = folders.to_vec();
+    while let Some(folder) = pending.pop() {
+        let identity = std::fs::canonicalize(&folder).unwrap_or_else(|_| folder.clone());
+        let identity = identity
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        if !visited.insert(identity) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"))
+            {
+                bundles.push(path);
+            } else if path.is_dir() {
+                pending.push(path);
+            }
+        }
     }
     bundles.sort();
     bundles.dedup();
     bundles
-}
-
-fn walk(folder: &Path, depth: usize, bundles: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let is_bundle = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("vst3"));
-        if is_bundle {
-            bundles.push(path);
-        } else if depth > 0 && path.is_dir() {
-            walk(&path, depth - 1, bundles);
-        }
-    }
 }
 
 /// The plugin library of a bundle for this system.
@@ -99,18 +102,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundles_are_found_in_vendor_folders_and_a_bundle_is_not_searched() {
+    fn bundles_are_found_in_nested_folders_and_a_bundle_is_not_searched() {
         let root = std::env::temp_dir().join(format!("rustel-vst3-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let inner = root.join("Vendor/Deep.vst3/Contents/Nested.vst3");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::create_dir_all(root.join("Top.VST3")).unwrap();
+        let deep_bundle = root.join("One/Two/Three/Four/Five/Six/Seven/Deep.vst3");
+        std::fs::create_dir_all(&deep_bundle).unwrap();
         std::fs::write(root.join("notes.txt"), "").unwrap();
 
         let found = find_bundles(&[root.clone(), root.clone(), root.join("missing")]);
         assert_eq!(
             found,
-            [root.join("Top.VST3"), root.join("Vendor/Deep.vst3")]
+            [
+                deep_bundle,
+                root.join("Top.VST3"),
+                root.join("Vendor/Deep.vst3")
+            ]
         );
         assert_eq!(binary_path(&root.join("Top.VST3")), None);
         // A dot in the bundle name stays in the library name. A second
