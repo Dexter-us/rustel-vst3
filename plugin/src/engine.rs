@@ -2153,6 +2153,7 @@ mod startup_scan_tests {
 #[cfg(test)]
 mod vst_entry_repair_tests {
     use super::{VstPluginEntry, reconcile_vst_entries};
+    use crate::vst_catalog::VstCatalog;
     use std::{fs, path::PathBuf};
 
     #[test]
@@ -2192,6 +2193,45 @@ mod vst_entry_repair_tests {
         assert_eq!(repaired.len(), 1);
         assert_eq!(repaired[0].bundle, working);
         assert!(repaired[0].midi_source);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn same_class_id_in_distinct_bundles_keeps_two_index_entries() {
+        let root =
+            std::env::temp_dir().join(format!("rustel-vst-duplicate-id-{}", std::process::id()));
+        let first_bundle = root.join("first-copy.vst3");
+        let second_bundle = root.join("second-copy.vst3");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&first_bundle).expect("create first bundle");
+        fs::create_dir_all(&second_bundle).expect("create second bundle");
+        let entry = |bundle: PathBuf| {
+            let key = VstCatalog::plugin_identity_key("same-class-id", &bundle);
+            VstPluginEntry {
+                key,
+                name: "Duplicate Name".into(),
+                bundle,
+                vendor: "Vendor".into(),
+                categories: "Instrument|Synth".into(),
+                instrument: true,
+                display_label: String::new(),
+                midi_source: false,
+                order: 0,
+                scan_ready: true,
+                scan_succeeded: true,
+                scan_error: None,
+            }
+        };
+
+        let (plugins, stats) = reconcile_vst_entries(vec![
+            entry(first_bundle.clone()),
+            entry(second_bundle.clone()),
+        ]);
+
+        assert_eq!(stats.duplicates, 0);
+        assert_eq!(plugins.len(), 2);
+        assert_ne!(plugins[0].key, plugins[1].key);
+        assert_ne!(plugins[0].bundle, plugins[1].bundle);
         let _ = fs::remove_dir_all(root);
     }
 }
@@ -2255,6 +2295,7 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                         Err(error) => (VstCatalog::default(), Some(error)),
                     };
                     *shared.vst_blacklisted_bundles.lock() = catalog.blacklisted_bundles();
+                    let mut identity_mappings = Vec::new();
                     let entries = rustel_runtime::vst::host()
                         .plugins()
                         .into_iter()
@@ -2274,12 +2315,19 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                                 rustel_vst_host::Status::Found
                                 | rustel_vst_host::Status::Loading => !plugin.class_id.is_empty(),
                             };
-                            let key = if plugin.class_id.is_empty() {
-                                format!("{}\t{}\t{}", plugin.vendor, plugin.name, plugin.categories)
-                            } else {
-                                plugin.class_id.clone()
-                            };
-                            let preference = catalog.preference(&key, index as u64 * 1024);
+                            let legacy_key = VstCatalog::legacy_plugin_key(
+                                &plugin.class_id,
+                                &plugin.vendor,
+                                &plugin.name,
+                                &plugin.categories,
+                            );
+                            let key = VstCatalog::plugin_identity_key(&legacy_key, &plugin.bundle);
+                            identity_mappings.push((legacy_key.clone(), key.clone()));
+                            let preference = catalog.preference_for_plugin(
+                                &key,
+                                &legacy_key,
+                                index as u64 * 1024,
+                            );
                             VstPluginEntry {
                                 key,
                                 name: plugin.name,
@@ -2296,6 +2344,8 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                             }
                         })
                         .collect::<Vec<_>>();
+                    let index_migration_warning =
+                        VstCatalog::migrate_user_index_memberships(&identity_mappings).err();
                     let (plugins, repair_stats) = reconcile_vst_entries(entries);
                     *shared.vst_sort.lock() = catalog.sort;
                     let mut messages = Vec::new();
@@ -2310,18 +2360,23 @@ fn worker(shared: Arc<Shared>, params: Arc<RustelParams>) {
                             "Repair complete: refreshed plugin folders and retried only new or failed bundles. Successful scan results and MIDI tags were preserved.".into()
                         } else {
                             format!(
-                                "Repair complete: hid {hidden_missing} missing bundle path(s), merged {} duplicate plugin ID(s), retried only new or failed bundles, and preserved successful scan results, MIDI tags, and files.",
+                                "Repair complete: hid {hidden_missing} missing bundle path(s), removed {} duplicate scan entries, retried only new or failed bundles, and preserved successful scan results, MIDI tags, and files.",
                                 repair_stats.duplicates
                             )
                         });
                     } else if repair_stats.duplicates > 0 || repair_stats.missing > 0 {
                         messages.push(format!(
-                            "Plugin list cleanup: hid {} missing bundle path(s) and merged {} duplicate plugin ID(s).",
+                            "Plugin list cleanup: hid {} missing bundle path(s) and removed {} duplicate scan entries.",
                             repair_stats.missing, repair_stats.duplicates
                         ));
                     }
                     if let Some(warning) = catalog_warning {
                         messages.push(warning);
+                    }
+                    if let Some(warning) = index_migration_warning {
+                        messages.push(format!(
+                            "Could not migrate saved plugin index entries: {warning}"
+                        ));
                     }
                     if plugins.is_empty() {
                         messages.push(

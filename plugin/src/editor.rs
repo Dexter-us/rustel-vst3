@@ -36,6 +36,7 @@ struct ScoreFileUi {
     plugin_directory_midi_only: bool,
     user_indexes: Vec<crate::vst_catalog::UserPluginIndex>,
     user_indexes_loaded: bool,
+    user_index_plugin_keys: Vec<String>,
     active_user_index: Option<u64>,
     new_user_index_name: String,
     rename_user_index_name: String,
@@ -2520,6 +2521,16 @@ fn draw_plugin_directory(
 ) {
     if !file_ui.plugin_directory_open {
         return;
+    }
+    let plugin_keys = shared
+        .vst_plugins
+        .lock()
+        .iter()
+        .map(|plugin| plugin.key.clone())
+        .collect::<Vec<_>>();
+    if file_ui.user_index_plugin_keys != plugin_keys {
+        file_ui.user_index_plugin_keys = plugin_keys;
+        file_ui.user_indexes_loaded = false;
     }
     if !file_ui.user_indexes_loaded {
         match crate::vst_catalog::VstCatalog::load() {

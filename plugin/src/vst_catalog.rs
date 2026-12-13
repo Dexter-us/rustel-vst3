@@ -114,6 +114,64 @@ impl VstCatalog {
             })
     }
 
+    pub fn preference_for_plugin(
+        &self,
+        identity_key: &str,
+        legacy_key: &str,
+        default_order: u64,
+    ) -> PluginPreference {
+        self.preferences
+            .get(identity_key)
+            .cloned()
+            .unwrap_or_else(|| self.preference(legacy_key, default_order))
+    }
+
+    pub fn legacy_plugin_key(class_id: &str, vendor: &str, name: &str, categories: &str) -> String {
+        if class_id.is_empty() {
+            format!("{vendor}\t{name}\t{categories}")
+        } else {
+            class_id.to_owned()
+        }
+    }
+
+    pub fn plugin_identity_key(legacy_key: &str, bundle: &Path) -> String {
+        format!(
+            "{}:{}@{}",
+            legacy_key.len(),
+            legacy_key,
+            bundle_path_key(bundle)
+        )
+    }
+
+    /// Moves old class-ID memberships to the matching bundle-specific keys.
+    /// One old entry expands to all bundles that reported that class ID.
+    pub fn migrate_user_index_memberships(identities: &[(String, String)]) -> Result<bool, String> {
+        let mut by_legacy_key = HashMap::<String, Vec<String>>::new();
+        for (legacy_key, identity_key) in identities {
+            let identities = by_legacy_key.entry(legacy_key.clone()).or_default();
+            if !identities.contains(identity_key) {
+                identities.push(identity_key.clone());
+            }
+        }
+        if by_legacy_key.is_empty() {
+            return Ok(false);
+        }
+        let _guard = CATALOG_LOCK
+            .lock()
+            .map_err(|_| "Plugin directory settings lock was poisoned.".to_owned())?;
+        let mut catalog = Self::load_unlocked()?;
+        let changed = catalog
+            .user_indexes
+            .iter_mut()
+            .fold(false, |changed, index| {
+                remap_user_index_members(index, &by_legacy_key) || changed
+            });
+        if changed {
+            catalog.write_user_indexes_unlocked()?;
+        }
+        Ok(changed)
+    }
+
     pub fn save_directory(
         sort: VstSort,
         preferences: &[SavedPluginPreference],
@@ -492,6 +550,34 @@ fn read_user_indexes_unlocked() -> Result<Vec<UserPluginIndex>, String> {
     validate_user_indexes(indexes)
 }
 
+fn remap_user_index_members(
+    index: &mut UserPluginIndex,
+    identities: &HashMap<String, Vec<String>>,
+) -> bool {
+    let mut rewritten = Vec::with_capacity(index.members.len());
+    let mut seen = std::collections::HashSet::new();
+    for member in &index.members {
+        let keys = identities
+            .get(&member.plugin_key)
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(&member.plugin_key));
+        for key in keys {
+            if seen.insert(key.clone()) {
+                rewritten.push(UserPluginIndexMember {
+                    plugin_key: key.clone(),
+                    folder: member.folder.clone(),
+                });
+            }
+        }
+    }
+    if rewritten == index.members {
+        false
+    } else {
+        index.members = rewritten;
+        true
+    }
+}
+
 fn validate_user_indexes(
     mut indexes: Vec<UserPluginIndex>,
 ) -> Result<Vec<UserPluginIndex>, String> {
@@ -669,10 +755,10 @@ fn unescape_field(value: &str) -> String {
 mod tests {
     use super::{
         PluginPreference, UserPluginIndex, UserPluginIndexMember, VstCatalog, VstSort,
-        escape_field, parse_blacklisted_bundles, serialize_blacklisted_bundles, unescape_field,
-        validate_user_indexes,
+        escape_field, parse_blacklisted_bundles, remap_user_index_members,
+        serialize_blacklisted_bundles, unescape_field, validate_user_indexes,
     };
-    use std::path::PathBuf;
+    use std::{collections::HashMap, path::PathBuf};
 
     #[test]
     fn escaped_directory_fields_round_trip() {
@@ -790,6 +876,82 @@ mod tests {
             validate_user_indexes(serde_json::from_slice(&encoded).expect("decode user indexes"))
                 .expect("validate user indexes");
         assert_eq!(decoded, indexes);
+    }
+
+    #[test]
+    fn plugin_identity_includes_bundle_path_and_keeps_legacy_preferences_readable() {
+        let first =
+            VstCatalog::plugin_identity_key("class-1", &PathBuf::from("Plugins/first.vst3"));
+        let second =
+            VstCatalog::plugin_identity_key("class-1", &PathBuf::from("Plugins/second.vst3"));
+        assert_ne!(first, second);
+
+        let mut catalog = VstCatalog::default();
+        catalog.preferences.insert(
+            "class-1".into(),
+            PluginPreference {
+                label: "Original label".into(),
+                midi_source: true,
+                order: 12,
+            },
+        );
+        assert_eq!(
+            catalog.preference_for_plugin(&first, "class-1", 99),
+            PluginPreference {
+                label: "Original label".into(),
+                midi_source: true,
+                order: 12,
+            }
+        );
+        catalog.preferences.insert(
+            first.clone(),
+            PluginPreference {
+                label: "First copy".into(),
+                midi_source: false,
+                order: 1,
+            },
+        );
+        assert_eq!(
+            catalog.preference_for_plugin(&first, "class-1", 99).label,
+            "First copy"
+        );
+        assert_eq!(
+            catalog.preference_for_plugin(&second, "class-1", 99).label,
+            "Original label"
+        );
+    }
+
+    #[test]
+    fn legacy_user_index_memberships_expand_to_each_matching_bundle() {
+        let mut index = UserPluginIndex {
+            id: 1,
+            name: "Favorites".into(),
+            folders: vec!["Synths".into()],
+            members: vec![UserPluginIndexMember {
+                plugin_key: "class-1".into(),
+                folder: "Synths".into(),
+            }],
+        };
+        let identities = HashMap::from([(
+            "class-1".to_owned(),
+            vec!["copy-a".to_owned(), "copy-b".to_owned()],
+        )]);
+
+        assert!(remap_user_index_members(&mut index, &identities));
+        assert_eq!(
+            index.members,
+            vec![
+                UserPluginIndexMember {
+                    plugin_key: "copy-a".into(),
+                    folder: "Synths".into(),
+                },
+                UserPluginIndexMember {
+                    plugin_key: "copy-b".into(),
+                    folder: "Synths".into(),
+                },
+            ]
+        );
+        assert!(!remap_user_index_members(&mut index, &identities));
     }
 
     #[test]

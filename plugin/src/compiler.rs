@@ -866,12 +866,16 @@ fn source_uses_indexed_midi(source: &str, language: Language) -> Result<bool, St
         if !names.iter().any(|name| name == &plugin.name) {
             return false;
         }
-        let key = if plugin.class_id.is_empty() {
-            format!("{}\t{}\t{}", plugin.vendor, plugin.name, plugin.categories)
-        } else {
-            plugin.class_id.clone()
-        };
-        catalog.preference(&key, 0).midi_source
+        let legacy_key = crate::vst_catalog::VstCatalog::legacy_plugin_key(
+            &plugin.class_id,
+            &plugin.vendor,
+            &plugin.name,
+            &plugin.categories,
+        );
+        let key = crate::vst_catalog::VstCatalog::plugin_identity_key(&legacy_key, &plugin.bundle);
+        catalog
+            .preference_for_plugin(&key, &legacy_key, 0)
+            .midi_source
             || plugin.categories.split('|').any(|category| {
                 matches!(
                     category.to_ascii_lowercase().as_str(),
