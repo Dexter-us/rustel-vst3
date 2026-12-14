@@ -1745,15 +1745,21 @@ fn draw_patch_editor(
                 egui::Stroke::new(2.5_f32, port_color(wire.signal)),
             );
             let midpoint = from.lerp(*to, 0.5);
-            let clicked = egui::Area::new(egui::Id::new(("rustel-patch-wire-remove", wire.source, wire.target)))
-                .order(egui::Order::Foreground)
-                .fixed_pos(midpoint - egui::vec2(12.0, 12.0))
-                .show(ui.ctx(), |ui| {
-                    ui.add_sized([24.0, 24.0], egui::Button::new("×"))
-                        .on_hover_text("Click × or double-click anywhere on this cable to disconnect it.")
-                        .clicked()
-                })
-                .inner;
+            let clicked = egui::Area::new(egui::Id::new((
+                "rustel-patch-wire-remove",
+                wire.source,
+                wire.target,
+            )))
+            .order(egui::Order::Foreground)
+            .fixed_pos(midpoint - egui::vec2(12.0, 12.0))
+            .show(ui.ctx(), |ui| {
+                ui.add_sized([24.0, 24.0], egui::Button::new("×"))
+                    .on_hover_text(
+                        "Click × or double-click anywhere on this cable to disconnect it.",
+                    )
+                    .clicked()
+            })
+            .inner;
             let double_clicked_on_wire = ui.input(|input| {
                 input
                     .pointer
@@ -3958,12 +3964,12 @@ fn set_trusted_orchestra_root_value(folder: &std::path::Path, params: &RustelPar
 mod vst_code_generation_tests {
     use super::{
         PATCH_NODE_COLLISION_HEIGHT, PATCH_NODE_COLUMN_STEP, PATCH_NODE_WIDTH, PluginPickerFilter,
-        VstCallKind, find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter,
+        VstCallKind, egui, find_vst_call_at_char, insert_code_at_char_range, insert_vst_parameter,
         list_orc_files, manufacturer_group, next_open_patch_position, orc_picker_start_directory,
         plugin_category_group, plugin_example, plugin_example_for_language, plugin_matches_search,
         plugin_midi_example, plugin_midi_example_for_language, plugin_midi_target_example,
         plugin_midi_target_example_for_language, plugin_picker_label, plugin_picker_matches,
-        egui, point_to_segment_distance, portable_orc_reference, rebase_portable_orc_references,
+        point_to_segment_distance, portable_orc_reference, rebase_portable_orc_references,
         replace_char_range, resolved_orc_path, should_use_portable_orchestra_root,
         sort_vst_plugins, text_at_char_range, trusted_orchestra_folder,
     };
@@ -3978,9 +3984,18 @@ mod vst_code_generation_tests {
     fn cable_hit_test_measures_distance_to_the_wire_segment() {
         let start = egui::pos2(0.0, 0.0);
         let end = egui::pos2(100.0, 0.0);
-        assert_eq!(point_to_segment_distance(egui::pos2(50.0, 0.0), start, end), 0.0);
-        assert_eq!(point_to_segment_distance(egui::pos2(50.0, 6.0), start, end), 6.0);
-        assert_eq!(point_to_segment_distance(egui::pos2(110.0, 0.0), start, end), 10.0);
+        assert_eq!(
+            point_to_segment_distance(egui::pos2(50.0, 0.0), start, end),
+            0.0
+        );
+        assert_eq!(
+            point_to_segment_distance(egui::pos2(50.0, 6.0), start, end),
+            6.0
+        );
+        assert_eq!(
+            point_to_segment_distance(egui::pos2(110.0, 0.0), start, end),
+            10.0
+        );
     }
 
     #[test]
@@ -4104,8 +4119,9 @@ mod vst_code_generation_tests {
             .expect("click on instrument method");
         assert_eq!(method_target.name, "Keys");
         let parameter_cursor = source.find("cutoff").unwrap();
-        let parameter_target = find_vst_call_at_char(source, source[..parameter_cursor].chars().count())
-            .expect("click on instrument parameter object");
+        let parameter_target =
+            find_vst_call_at_char(source, source[..parameter_cursor].chars().count())
+                .expect("click on instrument parameter object");
         assert_eq!(parameter_target.name, "Keys");
         let effect_cursor = source.find(".vst(").unwrap() + 2;
         let effect_target = find_vst_call_at_char(source, source[..effect_cursor].chars().count())
