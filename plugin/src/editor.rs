@@ -519,7 +519,7 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                         "Mini-notation mode accepts one pattern, such as bd [hh sd] bd. Load and Save support .strudel, .mondo, .mini, and .txt."
                     }
                 });
-                ui.small("Click a .vsti(\"Name\") or .vst(\"Name\") call to open its parameters; choose one to insert it into the code.");
+                ui.small("Click anywhere inside a .vsti(\"Name\") or .vst(\"Name\") call to open its parameters; choose one to insert it into the code.");
                 if !file_ui.message.is_empty() {
                     ui.colored_label(Color32::LIGHT_BLUE, &file_ui.message);
                 }
@@ -598,6 +598,8 @@ pub fn create(params: Arc<RustelParams>, shared: Arc<Shared>) -> Option<Box<dyn 
                                 output.state.clone().store(ui.ctx(), output.response.id);
                                 file_ui.editor_selection = Some(name_range);
                                 shared.request_vst_parameters(&target.name);
+                            } else {
+                                file_ui.message = "No VST call found there. Click anywhere inside a .vsti(\"Name\") or .vst(\"Name\") call to open its parameter list.".into();
                             }
                         }
                     }
@@ -1029,6 +1031,7 @@ fn plugin_picker_matches(plugin: &VstPluginEntry, filter: PluginPickerFilter) ->
 struct PatchNodeActions {
     changed: bool,
     input_clicked: bool,
+    disconnect_input: bool,
     output_clicked: bool,
     remove_clicked: bool,
     activate_block: bool,
@@ -1597,6 +1600,14 @@ fn draw_patch_editor(
                                 if response.clicked() {
                                     actions.input_clicked = true;
                                 }
+                                if connected
+                                    && ui
+                                        .small_button("Unhook")
+                                        .on_hover_text("Disconnect every cable entering this block.")
+                                        .clicked()
+                                {
+                                    actions.disconnect_input = true;
+                                }
                             }
                             if let Some(output) = node.kind.output_kind() {
                                 let selected = file_ui.patch_wire_from == Some(id);
@@ -1660,6 +1671,24 @@ fn draw_patch_editor(
                 );
             }
         }
+        if actions.disconnect_input {
+            let incoming = file_ui
+                .patch_graph
+                .connections
+                .iter()
+                .filter(|wire| wire.target == id)
+                .map(|wire| wire.source)
+                .collect::<Vec<_>>();
+            let removed = incoming
+                .into_iter()
+                .filter(|source| file_ui.patch_graph.disconnect(*source, id))
+                .count();
+            if removed > 0 {
+                file_ui.patch_message =
+                    format!("Disconnected {removed} cable(s) from {}.", node_title);
+                changed = true;
+            }
+        }
         if actions.remove_clicked {
             removed_node = Some(id);
         }
@@ -1704,6 +1733,7 @@ fn draw_patch_editor(
             egui::Id::new("rustel-patch-wires"),
         ))
         .with_clip_rect(canvas_rect);
+    let mut remove_canvas_wire = None;
     for wire in &file_ui.patch_graph.connections {
         if let (Some((_, Some(from))), Some((Some(to), _))) = (
             port_positions.get(&wire.source),
@@ -1714,7 +1744,34 @@ fn draw_patch_editor(
                 *to - *from,
                 egui::Stroke::new(2.5_f32, port_color(wire.signal)),
             );
+            let midpoint = from.lerp(*to, 0.5);
+            let clicked = egui::Area::new(egui::Id::new(("rustel-patch-wire-remove", wire.source, wire.target)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(midpoint - egui::vec2(12.0, 12.0))
+                .show(ui.ctx(), |ui| {
+                    ui.add_sized([24.0, 24.0], egui::Button::new("×"))
+                        .on_hover_text("Click × or double-click anywhere on this cable to disconnect it.")
+                        .clicked()
+                })
+                .inner;
+            let double_clicked_on_wire = ui.input(|input| {
+                input
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+                    .then(|| input.pointer.interact_pos())
+                    .flatten()
+                    .is_some_and(|pointer| point_to_segment_distance(pointer, *from, *to) <= 10.0)
+            });
+            if clicked || double_clicked_on_wire {
+                remove_canvas_wire = Some((wire.source, wire.target));
+            }
         }
+    }
+    if let Some((source, target)) = remove_canvas_wire
+        && file_ui.patch_graph.disconnect(source, target)
+    {
+        file_ui.patch_message = "Cable disconnected.".into();
+        changed = true;
     }
     if let (Some(source_id), Some(to)) = (
         file_ui.patch_wire_from,
@@ -2188,6 +2245,16 @@ fn port_color(kind: PortKind) -> Color32 {
     Color32::from_rgb(red, green, blue)
 }
 
+fn point_to_segment_distance(point: egui::Pos2, start: egui::Pos2, end: egui::Pos2) -> f32 {
+    let segment = end - start;
+    let length_squared = segment.length_sq();
+    if length_squared <= f32::EPSILON {
+        return point.distance(start);
+    }
+    let projection = ((point - start).dot(segment) / length_squared).clamp(0.0, 1.0);
+    point.distance(start + segment * projection)
+}
+
 fn replace_char_range(
     source: &str,
     selection: std::ops::Range<usize>,
@@ -2261,16 +2328,16 @@ fn find_vst_call_at_char(source: &str, cursor_char: usize) -> Option<VstCodeTarg
                 }
                 name_end += 1;
             }
-            if bytes.get(name_end) != Some(&quote)
-                || cursor_byte < name_start
-                || cursor_byte > name_end
-            {
+            if bytes.get(name_end) != Some(&quote) {
                 continue;
             }
             let name = decode_js_string(&source[name_start..name_end]);
             let Some(call_close_byte) = matching_delimiter(source, open_paren, b'(', b')') else {
                 continue;
             };
+            if cursor_byte < start || cursor_byte > call_close_byte {
+                continue;
+            }
             let mut after_name = name_end + 1;
             while bytes.get(after_name).is_some_and(u8::is_ascii_whitespace) {
                 after_name += 1;
@@ -3896,9 +3963,9 @@ mod vst_code_generation_tests {
         plugin_category_group, plugin_example, plugin_example_for_language, plugin_matches_search,
         plugin_midi_example, plugin_midi_example_for_language, plugin_midi_target_example,
         plugin_midi_target_example_for_language, plugin_picker_label, plugin_picker_matches,
-        portable_orc_reference, rebase_portable_orc_references, replace_char_range,
-        resolved_orc_path, should_use_portable_orchestra_root, sort_vst_plugins,
-        text_at_char_range, trusted_orchestra_folder,
+        egui, point_to_segment_distance, portable_orc_reference, rebase_portable_orc_references,
+        replace_char_range, resolved_orc_path, should_use_portable_orchestra_root,
+        sort_vst_plugins, text_at_char_range, trusted_orchestra_folder,
     };
     use crate::{
         engine::{VstParameterChoice, VstPluginEntry},
@@ -3906,6 +3973,15 @@ mod vst_code_generation_tests {
         vst_catalog::VstSort,
     };
     use std::fs;
+
+    #[test]
+    fn cable_hit_test_measures_distance_to_the_wire_segment() {
+        let start = egui::pos2(0.0, 0.0);
+        let end = egui::pos2(100.0, 0.0);
+        assert_eq!(point_to_segment_distance(egui::pos2(50.0, 0.0), start, end), 0.0);
+        assert_eq!(point_to_segment_distance(egui::pos2(50.0, 6.0), start, end), 6.0);
+        assert_eq!(point_to_segment_distance(egui::pos2(110.0, 0.0), start, end), 10.0);
+    }
 
     #[test]
     fn examples_choose_the_call_from_the_scanned_plugin_type() {
@@ -4018,6 +4094,24 @@ mod vst_code_generation_tests {
         let target = find_vst_call_at_char(instrument, cursor).expect("instrument name");
         assert_eq!(target.name, "Keys");
         assert_eq!(target.kind, VstCallKind::Instrument);
+    }
+
+    #[test]
+    fn parameter_picker_target_accepts_clicks_across_the_full_plugin_call() {
+        let source = r#"note(\"c3\").vsti(\"Keys\", { \"cutoff\": 0.5 }).vst(\"Room Verb\")"#;
+        let method_cursor = source.find(".vsti").unwrap() + 2;
+        let method_target = find_vst_call_at_char(source, source[..method_cursor].chars().count())
+            .expect("click on instrument method");
+        assert_eq!(method_target.name, "Keys");
+        let parameter_cursor = source.find("cutoff").unwrap();
+        let parameter_target = find_vst_call_at_char(source, source[..parameter_cursor].chars().count())
+            .expect("click on instrument parameter object");
+        assert_eq!(parameter_target.name, "Keys");
+        let effect_cursor = source.find(".vst(").unwrap() + 2;
+        let effect_target = find_vst_call_at_char(source, source[..effect_cursor].chars().count())
+            .expect("click on effect method");
+        assert_eq!(effect_target.name, "Room Verb");
+        assert_eq!(effect_target.kind, VstCallKind::Effect);
     }
 
     #[test]
