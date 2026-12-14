@@ -1147,6 +1147,8 @@ fn draw_patch_editor(
                     {
                         Ok(code) => {
                             let cursor = code.chars().count();
+                            *params.draft.lock() = code.clone();
+                            changed = true;
                             file_ui.pending_score_update = Some((code, cursor));
                             let switched_to_strudel = {
                                 let mut language = params.score_language.lock();
