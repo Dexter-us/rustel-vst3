@@ -4113,7 +4113,7 @@ mod vst_code_generation_tests {
 
     #[test]
     fn parameter_picker_target_accepts_clicks_across_the_full_plugin_call() {
-        let source = r#"note(\"c3\").vsti(\"Keys\", { \"cutoff\": 0.5 }).vst(\"Room Verb\")"#;
+        let source = r#"note("c3").vsti("Keys", { "cutoff": 0.5 }).vst("Room Verb")"#;
         let method_cursor = source.find(".vsti").unwrap() + 2;
         let method_target = find_vst_call_at_char(source, source[..method_cursor].chars().count())
             .expect("click on instrument method");
