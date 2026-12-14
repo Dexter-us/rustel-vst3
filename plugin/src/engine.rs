@@ -1393,6 +1393,47 @@ impl Engine {
                     live_csound_pcm[index * 2 + 1] = live_csound_right[index];
                 }
             }
+            let midi_effect_target = self.plan.as_ref().and_then(|plan| {
+                if plan.live_vsti.is_some() {
+                    Some(0)
+                } else if plan.live_csound.is_some() && live_csound_enabled {
+                    Some(1)
+                } else if plan.host_midi_backend.is_some() {
+                    Some(2)
+                } else if plan.host_midi_input
+                    || plan.live_midi_plugin.is_some()
+                    || !plan.midi_output_events.is_empty()
+                {
+                    Some(3)
+                } else {
+                    None
+                }
+            });
+            if let Some(target) = midi_effect_target
+                && let Some(plan) = self.plan.as_mut()
+                && let Some(effects) = plan.live_audio_effects.as_mut()
+            {
+                let target_pcm = match target {
+                    0 => &mut live_vsti_pcm,
+                    1 => &mut live_csound_pcm,
+                    2 => &mut host_midi_pcm,
+                    _ => &mut hosted_midi_pcm,
+                };
+                let (left, right) = match target {
+                    0 => (&mut live_vsti_left, &mut live_vsti_right),
+                    1 => (&mut live_csound_left, &mut live_csound_right),
+                    _ => (&mut live_vsti_left, &mut live_vsti_right),
+                };
+                for index in 0..frames {
+                    left[index] = target_pcm[index * 2];
+                    right[index] = target_pcm[index * 2 + 1];
+                }
+                effects.process(&mut left[..frames], &mut right[..frames]);
+                for index in 0..frames {
+                    target_pcm[index * 2] = left[index];
+                    target_pcm[index * 2 + 1] = right[index];
+                }
+            }
             for index in 0..frames {
                 let target = if playing { 1.0 } else { 0.0 };
                 let step = (self.sample_rate * 0.005).recip() as f32;

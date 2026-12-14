@@ -1,9 +1,13 @@
 //! Compile an explicit repeating phrase away from the audio callback.
 use rustel_engine::{
     ScoreImportAccess, Session, SessionConfig,
-    audio::{CompactKabelControls, InsertNote, InsertSlot, OnsetEvent, ScalarBackend},
+    audio::{
+        CompactKabelControls, EFFECT_CHAIN, InsertNote, InsertParam, InsertSlot, OnsetEvent,
+        OrbitInsert, ScalarBackend,
+    },
 };
 use rustel_runtime::Language;
+use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -84,6 +88,7 @@ pub struct PreparedPlan {
     pub live_midi_plugin: Option<String>,
     pub live_vsti: Option<LiveVstiProcessor>,
     pub live_csound: Option<LiveCsoundProcessor>,
+    pub live_audio_effects: Option<LiveAudioEffects>,
     pub vst_editors: Vec<rustel_vst_host::PluginEditor>,
     pub period_beats: f64,
     pub rendered_bpm: f64,
@@ -93,6 +98,38 @@ pub struct PreparedPlan {
 
 const MAX_RENDERED_PHRASE_BYTES: usize = 128 * 1024 * 1024;
 static MIDI_TARGET_CHAIN: AtomicU64 = AtomicU64::new(u64::MAX / 2);
+
+pub struct LiveAudioEffects {
+    chain: u64,
+    inserts: Vec<Box<dyn OrbitInsert>>,
+}
+
+impl LiveAudioEffects {
+    pub fn process(&mut self, left: &mut [f32], right: &mut [f32]) {
+        for insert in &mut self.inserts {
+            insert.process(left, right);
+        }
+    }
+}
+
+impl Drop for LiveAudioEffects {
+    fn drop(&mut self) {
+        rustel_runtime::vst::host().keep(
+            self.chain,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![self.chain],
+        );
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+struct MidiTargetEffect {
+    plugin: String,
+    #[serde(default)]
+    parameters: String,
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RustelMidiSynth {
@@ -194,6 +231,169 @@ fn midi_target(source: &str) -> Result<Option<HostedMidiTarget>, String> {
         }
     }
     Ok(target)
+}
+
+fn midi_target_effects(source: &str) -> Result<Vec<MidiTargetEffect>, String> {
+    let mut effects = Vec::new();
+    for line in source.lines() {
+        let Some(value) = line.trim().strip_prefix("// MIDI effect: ") else {
+            continue;
+        };
+        let effect = serde_json::from_str::<MidiTargetEffect>(value)
+            .map_err(|error| format!("Could not read a MIDI target effect: {error}"))?;
+        if effect.plugin.trim().is_empty() || effect.plugin.chars().any(char::is_control) {
+            return Err("MIDI target effects need a valid plugin name.".into());
+        }
+        effects.push(effect);
+    }
+    if effects.len() > EFFECT_CHAIN {
+        return Err(format!(
+            "A MIDI target can have at most {EFFECT_CHAIN} VST3 effects."
+        ));
+    }
+    Ok(effects)
+}
+
+fn effect_parameter_assignments(source: &str) -> Result<Vec<(String, f32)>, String> {
+    let source = source.trim();
+    if source.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source = source
+        .strip_prefix('{')
+        .and_then(|source| source.strip_suffix('}'))
+        .ok_or_else(|| {
+            "VST3 effect parameters must use an object such as { \"mix\": 0.5 }.".to_owned()
+        })?;
+    let mut assignments = Vec::new();
+    for entry in source
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        let (name, value) = entry.split_once(':').ok_or_else(|| {
+            "Each VST3 effect parameter needs a name and a normalized value.".to_owned()
+        })?;
+        let name = name.trim().trim_matches(['"', '\'']).trim();
+        if name.is_empty() {
+            return Err("VST3 effect parameter names cannot be empty.".into());
+        }
+        let value = value
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            .ok_or_else(|| {
+                format!("The value for VST3 effect parameter '{name}' must be between 0 and 1.")
+            })?;
+        assignments.push((name.to_owned(), value));
+    }
+    Ok(assignments)
+}
+
+fn prepare_midi_target_effects(
+    effects: &[MidiTargetEffect],
+    sample_rate: u32,
+    cancelled: &AtomicBool,
+    expose_editors: bool,
+) -> Result<(LiveAudioEffects, Vec<rustel_vst_host::PluginEditor>), String> {
+    if effects.len() > EFFECT_CHAIN {
+        return Err(format!(
+            "A MIDI target can have at most {EFFECT_CHAIN} VST3 effects."
+        ));
+    }
+    let chain = MIDI_TARGET_CHAIN.fetch_add(1, Ordering::Relaxed);
+    let host = rustel_runtime::vst::host();
+    let mut live_effects = LiveAudioEffects {
+        chain,
+        inserts: Vec::with_capacity(effects.len()),
+    };
+    let mut editors = Vec::new();
+    for (stage, effect) in effects.iter().enumerate() {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Score evaluation was cancelled.".into());
+        }
+        let plugin = match host.resolve(&effect.plugin, true) {
+            rustel_runtime::vst::Resolved::Ready(_, plugin) if !plugin.is_instrument() => plugin,
+            rustel_runtime::vst::Resolved::Ready(_, _) => {
+                return Err(format!(
+                    "{} is an instrument; a MIDI target effect must be a VST3 effect.",
+                    effect.plugin
+                ));
+            }
+            rustel_runtime::vst::Resolved::Pending => {
+                return Err(format!(
+                    "{} is still loading; evaluate again.",
+                    effect.plugin
+                ));
+            }
+            rustel_runtime::vst::Resolved::Missing => {
+                return Err(format!(
+                    "No scanned VST3 effect has the name '{}'.",
+                    effect.plugin
+                ));
+            }
+            rustel_runtime::vst::Resolved::Failed(reason) => {
+                return Err(format!("{} did not load: {reason}", effect.plugin));
+            }
+        };
+        let mut parameters = Vec::new();
+        for (name, value) in effect_parameter_assignments(&effect.parameters)? {
+            let parameter = plugin
+                .params()
+                .iter()
+                .find(|parameter| {
+                    parameter.key.eq_ignore_ascii_case(&name)
+                        || parameter.name.eq_ignore_ascii_case(&name)
+                })
+                .ok_or_else(|| {
+                    format!("{} has no VST3 parameter named '{name}'.", effect.plugin)
+                })?;
+            parameters.push(InsertParam {
+                id: parameter.id,
+                value,
+            });
+        }
+        let key = host
+            .key(&effect.plugin, None, true)
+            .map_err(|error| error.to_string())?
+            .map(|(key, _)| key)
+            .ok_or_else(|| format!("{} is not ready as a VST3 effect.", effect.plugin))?;
+        let slot = InsertSlot::effect(chain, stage);
+        let mut insert = host
+            .insert_interactive(key, sample_rate, slot)
+            .ok_or_else(|| format!("Could not prepare VST3 effect {}.", effect.plugin))?;
+        for parameter in parameters {
+            insert.set_param_now(parameter);
+        }
+        if expose_editors {
+            editors.push(
+                host.editor_for(key, sample_rate, slot)
+                    .ok_or_else(|| format!("Could not open the editor for {}.", effect.plugin))?,
+            );
+        }
+        live_effects.inserts.push(insert);
+    }
+    Ok((live_effects, editors))
+}
+
+fn process_stereo_effects(audio: &mut [f32], effects: &mut LiveAudioEffects) {
+    let mut offset = 0;
+    while offset + 1 < audio.len() {
+        let frames = ((audio.len() - offset) / 2).min(128);
+        let mut left = [0.0; 128];
+        let mut right = [0.0; 128];
+        for frame in 0..frames {
+            left[frame] = audio[offset + frame * 2];
+            right[frame] = audio[offset + frame * 2 + 1];
+        }
+        effects.process(&mut left[..frames], &mut right[..frames]);
+        for frame in 0..frames {
+            audio[offset + frame * 2] = left[frame];
+            audio[offset + frame * 2 + 1] = right[frame];
+        }
+        offset += frames * 2;
+    }
 }
 
 fn csound_midi_routes(source: &str) -> Result<Vec<crate::live_csound::MidiTargetRoute>, String> {
@@ -1143,7 +1343,11 @@ pub fn compile_with_language(
     let live_source = live_midi_source(source)?;
     let host_midi_input = has_host_midi_input(source)?;
     let midi_target = midi_target(source)?;
+    let midi_effects = midi_target_effects(source)?;
     let csound_routes = csound_midi_routes(source)?;
+    if !midi_effects.is_empty() && midi_target.is_none() && csound_routes.is_empty() {
+        return Err("VST3 MIDI target effects need a MIDI target or Csound channel routes.".into());
+    }
     if host_midi_input && live_source.is_some() {
         return Err(
             "A Patch can use either DAW MIDI input or a live MIDI VST source, not both.".into(),
@@ -1157,7 +1361,7 @@ pub fn compile_with_language(
     if !csound_routes.is_empty() && live_source.is_none() && !host_midi_input {
         return Err("Csound channel routes need a live MIDI VST3 source or DAW MIDI input.".into());
     }
-    let uses_vst = !score_vst_names(source, language).is_empty();
+    let uses_vst = !score_vst_names(source, language).is_empty() || !midi_effects.is_empty();
     if (midi_target.is_some() || !csound_routes.is_empty())
         && !uses_vst
         && live_source.is_none()
@@ -1293,6 +1497,15 @@ pub fn compile_with_language(
                 }
             }
         };
+        let live_audio_effects = if midi_effects.is_empty() {
+            None
+        } else {
+            crate::portable_vst::configure(vst3_folders, cancelled)?;
+            let (effects, editors) =
+                prepare_midi_target_effects(&midi_effects, sample_rate, cancelled, true)?;
+            vst_editors.extend(editors);
+            Some(effects)
+        };
         return Ok(Box::new(PreparedPlan {
             backend: ScalarBackend::prepared(sample_rate, 64)?,
             notes: Vec::new(),
@@ -1307,6 +1520,7 @@ pub fn compile_with_language(
             live_midi_plugin: None,
             live_vsti,
             live_csound,
+            live_audio_effects,
             vst_editors,
             period_beats,
             rendered_bpm: bpm,
@@ -1375,6 +1589,15 @@ pub fn compile_with_language(
                 }
             }
         };
+        let live_audio_effects = if midi_effects.is_empty() {
+            None
+        } else {
+            crate::portable_vst::configure(vst3_folders, cancelled)?;
+            let (effects, editors) =
+                prepare_midi_target_effects(&midi_effects, sample_rate, cancelled, true)?;
+            vst_editors.extend(editors);
+            Some(effects)
+        };
         let diagnostics = if csound_routes.is_empty() {
             format!("Live MIDI source: {source_name}. Open its editor and start streaming.")
         } else {
@@ -1411,6 +1634,7 @@ pub fn compile_with_language(
             live_midi_plugin: Some(source_name.clone()),
             live_vsti,
             live_csound,
+            live_audio_effects,
             vst_editors,
             period_beats,
             rendered_bpm: bpm,
@@ -1544,7 +1768,7 @@ pub fn compile_with_language(
                 return Err(plugin_errors.join("\n"));
             }
         }
-        let target_audio = match midi_target.as_ref() {
+        let mut target_audio = match midi_target.as_ref() {
             Some(HostedMidiTarget::Vsti(target_name)) => Some(render_midi_to_vsti(
                 target_name,
                 &midi_output_events,
@@ -1580,6 +1804,24 @@ pub fn compile_with_language(
                 cancelled,
             )?),
             Some(HostedMidiTarget::Rustel(_)) | None => None,
+        };
+        let mut midi_target_effect_editors = Vec::new();
+        let live_audio_effects = if midi_effects.is_empty() {
+            None
+        } else if matches!(midi_target.as_ref(), Some(HostedMidiTarget::Rustel(_))) {
+            crate::portable_vst::configure(vst3_folders, cancelled)?;
+            let (effects, editors) =
+                prepare_midi_target_effects(&midi_effects, sample_rate, cancelled, true)?;
+            midi_target_effect_editors = editors;
+            Some(effects)
+        } else {
+            if let Some(target_audio) = &mut target_audio {
+                crate::portable_vst::configure(vst3_folders, cancelled)?;
+                let (mut effects, _) =
+                    prepare_midi_target_effects(&midi_effects, sample_rate, cancelled, false)?;
+                process_stereo_effects(target_audio, &mut effects);
+            }
+            None
         };
         if let Some(target_audio) = target_audio {
             for (output, target) in rendered_phrase.iter_mut().zip(target_audio) {
@@ -1645,7 +1887,8 @@ pub fn compile_with_language(
             live_midi_plugin: None,
             live_vsti: None,
             live_csound: None,
-            vst_editors: Vec::new(),
+            live_audio_effects,
+            vst_editors: midi_target_effect_editors,
             period_beats,
             rendered_bpm: bpm,
             sample_rate,
@@ -1726,6 +1969,7 @@ pub fn compile_with_language(
         live_midi_plugin: None,
         live_vsti: None,
         live_csound: None,
+        live_audio_effects: None,
         vst_editors,
         period_beats,
         rendered_bpm: bpm,
@@ -2271,6 +2515,32 @@ mod tests {
             ),
             ["Serum 2", "ott"]
         );
+    }
+
+    #[test]
+    fn reads_patch_midi_effect_metadata_and_normalized_parameters() {
+        let source = r#"// MIDI target: vsti "Mercury-4"
+// MIDI effect: {"plugin":"Room Verb","parameters":"{ \"mix\": 0.375 }"}
+"#;
+        let effects = midi_target_effects(source).expect("effect metadata parses");
+        assert_eq!(
+            effects,
+            [MidiTargetEffect {
+                plugin: "Room Verb".into(),
+                parameters: r#"{ "mix": 0.375 }"#.into(),
+            }]
+        );
+        assert_eq!(
+            effect_parameter_assignments(&effects[0].parameters).expect("parameters parse"),
+            [("mix".into(), 0.375)]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_patch_effect_parameters() {
+        assert!(effect_parameter_assignments("{ mix: 1.5 }").is_err());
+        assert!(effect_parameter_assignments("{ mix: NaN }").is_err());
+        assert!(midi_target_effects("// MIDI effect: not-json").is_err());
     }
 
     #[test]

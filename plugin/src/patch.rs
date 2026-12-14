@@ -194,6 +194,12 @@ pub struct PatchConnection {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct PatchVstEffect {
+    plugin: String,
+    parameters: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PatchGraph {
     version: u32,
     next_id: u64,
@@ -507,6 +513,7 @@ impl PatchGraph {
         let mut branches = Vec::new();
         let mut midi_target = None;
         let mut midi_routes = Vec::new();
+        let mut midi_effects = Vec::new();
         let mut live_midi_source = None;
         let mut host_midi_input = false;
         for wire in self
@@ -538,6 +545,7 @@ impl PatchGraph {
                 }
                 midi_routes.push(route);
             }
+            midi_effects.extend(branch.midi_effects);
             if let Some(source) = branch.live_midi_source {
                 if live_midi_source
                     .as_ref()
@@ -595,6 +603,13 @@ impl PatchGraph {
             }
         } else if let Some(target) = midi_target {
             lines.push(format!("// MIDI target: {target}"));
+        }
+        for effect in midi_effects {
+            lines.push(format!(
+                "// MIDI effect: {}",
+                serde_json::to_string(&effect)
+                    .map_err(|error| format!("Could not generate the MIDI effect: {error}"))?
+            ));
         }
         let mut orc_files = self
             .nodes
@@ -726,6 +741,7 @@ impl PatchGraph {
                 signal: PortKind::Midi,
                 midi_target: None,
                 midi_routes: Vec::new(),
+                midi_effects: Vec::new(),
                 hosted_midi_source: false,
                 live_midi_source: None,
                 host_midi_input: false,
@@ -738,6 +754,7 @@ impl PatchGraph {
                         signal: PortKind::Midi,
                         midi_target: None,
                         midi_routes: Vec::new(),
+                        midi_effects: Vec::new(),
                         hosted_midi_source: true,
                         live_midi_source: Some(plugin.clone()),
                         host_midi_input: false,
@@ -759,6 +776,7 @@ impl PatchGraph {
                     signal: PortKind::Midi,
                     midi_target: input.midi_target,
                     midi_routes: input.midi_routes,
+                    midi_effects: input.midi_effects,
                     hosted_midi_source: true,
                     live_midi_source: None,
                     host_midi_input: false,
@@ -769,6 +787,7 @@ impl PatchGraph {
                 signal: PortKind::Midi,
                 midi_target: None,
                 midi_routes: Vec::new(),
+                midi_effects: Vec::new(),
                 hosted_midi_source: true,
                 live_midi_source: None,
                 host_midi_input: true,
@@ -812,6 +831,7 @@ impl PatchGraph {
                         signal: PortKind::Audio,
                         midi_target,
                         midi_routes,
+                        midi_effects: input.midi_effects,
                         hosted_midi_source: true,
                         live_midi_source: input.live_midi_source,
                         host_midi_input: input.host_midi_input,
@@ -840,6 +860,7 @@ impl PatchGraph {
                         signal: PortKind::Audio,
                         midi_target: None,
                         midi_routes: Vec::new(),
+                        midi_effects: Vec::new(),
                         hosted_midi_source: false,
                         live_midi_source: None,
                         host_midi_input: false,
@@ -864,13 +885,17 @@ impl PatchGraph {
                 if (input.midi_target.is_some() || !input.midi_routes.is_empty())
                     && port == PortKind::Audio
                 {
-                    return Err("An effect cannot be added after a hosted MIDI target in the current score renderer.".into());
+                    return Err(
+                        "Use a VST3 effect node after a hosted MIDI target; audio expression nodes cannot process that route."
+                            .into(),
+                    );
                 }
                 GeneratedExpression {
                     code: format!("({}){}", input.code, suffix.trim()),
                     signal: port,
                     midi_target: input.midi_target,
                     midi_routes: input.midi_routes,
+                    midi_effects: input.midi_effects,
                     hosted_midi_source: input.hosted_midi_source,
                     live_midi_source: input.live_midi_source,
                     host_midi_input: input.host_midi_input,
@@ -882,22 +907,38 @@ impl PatchGraph {
                     return Err("A VST3 effect needs an audio input.".into());
                 }
                 if input.midi_target.is_some() || !input.midi_routes.is_empty() {
-                    return Err("A VST3 effect cannot follow a hosted MIDI target in the current score renderer.".into());
-                }
-                let parameters = parameters.trim();
-                let args = if parameters.is_empty() {
-                    js_string_literal(plugin)
+                    let mut midi_effects = input.midi_effects;
+                    midi_effects.push(PatchVstEffect {
+                        plugin: plugin.clone(),
+                        parameters: parameters.trim().to_owned(),
+                    });
+                    GeneratedExpression {
+                        code: input.code,
+                        signal: PortKind::Audio,
+                        midi_target: input.midi_target,
+                        midi_routes: input.midi_routes,
+                        midi_effects,
+                        hosted_midi_source: input.hosted_midi_source,
+                        live_midi_source: input.live_midi_source,
+                        host_midi_input: input.host_midi_input,
+                    }
                 } else {
-                    format!("{}, {parameters}", js_string_literal(plugin))
-                };
-                GeneratedExpression {
-                    code: format!("({}).vst({args})", input.code),
-                    signal: PortKind::Audio,
-                    midi_target: None,
-                    midi_routes: Vec::new(),
-                    hosted_midi_source: false,
-                    live_midi_source: None,
-                    host_midi_input: false,
+                    let parameters = parameters.trim();
+                    let args = if parameters.is_empty() {
+                        js_string_literal(plugin)
+                    } else {
+                        format!("{}, {parameters}", js_string_literal(plugin))
+                    };
+                    GeneratedExpression {
+                        code: format!("({}).vst({args})", input.code),
+                        signal: PortKind::Audio,
+                        midi_target: None,
+                        midi_routes: Vec::new(),
+                        midi_effects: Vec::new(),
+                        hosted_midi_source: false,
+                        live_midi_source: None,
+                        host_midi_input: false,
+                    }
                 }
             }
             PatchNodeKind::Output => {
@@ -956,6 +997,7 @@ struct GeneratedExpression {
     signal: PortKind,
     midi_target: Option<String>,
     midi_routes: Vec<(u8, String)>,
+    midi_effects: Vec<PatchVstEffect>,
     hosted_midi_source: bool,
     live_midi_source: Option<String>,
     host_midi_input: bool,
@@ -1145,6 +1187,60 @@ mod tests {
             .expect("audio chain generates");
         assert!(code.contains(".s(\"sine\")"));
         assert!(code.contains(".vst(\"Room Verb\", { mix: 0.5 })"));
+    }
+
+    #[test]
+    fn hosted_midi_target_can_feed_vst_effects_and_keeps_parameters() {
+        let mut graph = PatchGraph::default();
+        let note_id = graph
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, PatchNodeKind::NotePattern { .. }))
+            .expect("note source")
+            .id;
+        let instrument = graph
+            .nodes
+            .iter_mut()
+            .find(|node| matches!(node.kind, PatchNodeKind::Instrument { .. }))
+            .expect("instrument");
+        let instrument_id = instrument.id;
+        instrument.kind = PatchNodeKind::Instrument {
+            instrument: InstrumentKind::Vsti,
+            value: "Mercury-4".into(),
+            orc_file: None,
+        };
+        assert!(graph.remove_node(note_id));
+
+        let source = graph
+            .add_node(
+                PatchNodeKind::MidiVst {
+                    plugin: "Logo MIDI".into(),
+                    is_effect: false,
+                },
+                [120.0, 120.0],
+            )
+            .expect("MIDI source");
+        graph
+            .connect(source, instrument_id)
+            .expect("connect live MIDI to VSTi");
+        let effect = add_audio_effect(&mut graph, instrument_id);
+
+        let code = graph
+            .generate_code_with_orchestra_root("")
+            .expect("MIDI target effect chain generates");
+        assert!(code.contains("// LIVE MIDI SOURCE: \"Logo MIDI\""));
+        assert!(code.contains("// MIDI target: vsti \"Mercury-4\""));
+        assert!(code.contains(&format!(
+            "// MIDI effect: {}",
+            serde_json::json!({"plugin": "Room Verb", "parameters": "{ mix: 0.5 }"})
+        )));
+        let output = graph
+            .nodes
+            .iter()
+            .find(|node| matches!(node.kind, PatchNodeKind::Output))
+            .expect("output")
+            .id;
+        assert!(graph.disconnect(effect, output));
     }
 
     #[test]

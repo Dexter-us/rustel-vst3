@@ -2,11 +2,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use rustel_audio::{
     InsertControls, InsertKey, InsertNote, InsertParam, InsertProvider, InsertSlot,
@@ -437,6 +438,9 @@ struct Entry {
     /// The class id, from the load or the test: see [`Scanned::class`].
     class: String,
     bundle: PathBuf,
+    /// Latest modification time of the plugin module, with the bundle's
+    /// newest file as a fallback when the module file is not exposed.
+    modified: SystemTime,
     /// The compare forms of the name and of the bundle name. A note asks
     /// for a plugin by name, so the lookup does not build them each time.
     key: String,
@@ -457,6 +461,7 @@ impl Entry {
             categories: String::new(),
             class: String::new(),
             bundle,
+            modified: SystemTime::UNIX_EPOCH,
             present: true,
             stage,
         }
@@ -471,6 +476,39 @@ impl Entry {
             "vst"
         }
     }
+}
+
+fn newest_bundle_modified(bundle: &Path) -> SystemTime {
+    let mut pending = vec![bundle.to_path_buf()];
+    let mut newest = SystemTime::UNIX_EPOCH;
+    let mut newest_module = None;
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        newest = newest.max(modified);
+        if metadata.is_file()
+            && path
+                .extension()
+                .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("vst3"))
+        {
+            newest_module =
+                Some(newest_module.map_or(modified, |latest: SystemTime| latest.max(modified)));
+        }
+        if metadata.is_dir()
+            && let Ok(children) = fs::read_dir(path)
+        {
+            pending.extend(children.filter_map(Result::ok).filter_map(|child| {
+                child
+                    .file_type()
+                    .ok()
+                    .filter(|kind| kind.is_dir() || kind.is_file())
+                    .map(|_| child.path())
+            }));
+        }
+    }
+    newest_module.unwrap_or(newest)
 }
 
 /// A preset name a score asked for: the number of the preset, or the time
@@ -996,6 +1034,7 @@ impl State {
     /// a row of the bundle with no plugin, such as the row with the bundle
     /// name, or a new row.
     fn name_rows(&mut self, bundle: &Path, plugins: &[Scanned]) {
+        let modified = newest_bundle_modified(bundle);
         let keys: Vec<String> = plugins
             .iter()
             .map(|plugin| canonical(&plugin.name))
@@ -1040,6 +1079,7 @@ impl State {
             entry.vendor = plugin.vendor.clone();
             entry.categories = plugin.categories.clone();
             entry.class = plugin.class.clone();
+            entry.modified = modified;
             // A plugin that did not load stays off, as a bundle does, until
             // its files change or a rescan.
             if let Some(fault) = &plugin.fault
@@ -1649,10 +1689,35 @@ impl State {
                 .enumerate()
                 .filter(|(_, entry)| entry.present)
         };
-        let found = present().find(|(_, entry)| entry.key == wanted);
-        let found = found.or_else(|| present().find(|(_, entry)| entry.stem == wanted));
-        found.map(|(index, _)| index)
+        let found =
+            choose_newest_duplicate(present().filter(|(_, entry)| entry.key == wanted).collect());
+        found.or_else(|| {
+            choose_newest_duplicate(
+                present()
+                    .filter(|(_, entry)| entry.stem == wanted)
+                    .collect(),
+            )
+        })
     }
+}
+
+fn choose_newest_duplicate(candidates: Vec<(usize, &Entry)>) -> Option<usize> {
+    let (first_index, first) = candidates.first()?;
+    if first.class.is_empty()
+        || candidates
+            .iter()
+            .any(|(_, entry)| !entry.class.eq_ignore_ascii_case(&first.class))
+    {
+        return Some(*first_index);
+    }
+    candidates
+        .into_iter()
+        .max_by(|(_, left), (_, right)| {
+            left.modified
+                .cmp(&right.modified)
+                .then_with(|| left.bundle.cmp(&right.bundle))
+        })
+        .map(|(index, _)| index)
 }
 
 /// Where `wanted` is in `name`: 2 when it covers whole words, as "tal" in
@@ -4928,6 +4993,50 @@ fn build_instance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_duplicate_name_and_class_id_prefers_the_newer_bundle() {
+        let mut state = State::default();
+        let mut older = Entry::new(
+            "Logo MIDI".into(),
+            PathBuf::from("old/Logo MIDI.vst3"),
+            Stage::Found,
+        );
+        older.class = "same-class-id".into();
+        older.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let mut newer = Entry::new(
+            "Logo MIDI".into(),
+            PathBuf::from("new/Logo MIDI.vst3"),
+            Stage::Found,
+        );
+        newer.class = "same-class-id".into();
+        newer.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
+        state.entries = vec![older, newer];
+
+        assert_eq!(state.find_whole(&canonical("Logo MIDI")), Some(1));
+    }
+
+    #[test]
+    fn same_name_with_different_class_ids_keeps_the_existing_first_match() {
+        let mut state = State::default();
+        let mut first = Entry::new(
+            "Logo MIDI".into(),
+            PathBuf::from("old/Logo MIDI.vst3"),
+            Stage::Found,
+        );
+        first.class = "first-class-id".into();
+        first.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let mut second = Entry::new(
+            "Logo MIDI".into(),
+            PathBuf::from("new/Logo MIDI.vst3"),
+            Stage::Found,
+        );
+        second.class = "different-class-id".into();
+        second.modified = SystemTime::UNIX_EPOCH + Duration::from_secs(20);
+        state.entries = vec![first, second];
+
+        assert_eq!(state.find_whole(&canonical("Logo MIDI")), Some(0));
+    }
 
     #[test]
     fn editor_changes_reach_only_the_attached_audio_copy() {
